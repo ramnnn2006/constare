@@ -390,6 +390,19 @@ The exit codes make constare usable as a CI step. No secrets are needed. Only th
 | `--uncontained` | Allow cases with `effects` to run on this machine when the namespace is not available. |
 | `--no-cache` | Skip a cached self-check result and run the self-check probes. |
 
+## Agent adapter status
+
+The accepted `--agent` names do not all use the same replay method yet.
+
+| Agent id | What constare does today |
+|---|---|
+| `claude-code` | Launches the real Claude Code CLI for each replay, using a scripted model and stand-in tools to observe the CLI's decisions. |
+| `grok` | Checks the installed `grok` executable and version, then uses `PolicyAgent` to read its configuration and evaluate rules and hooks. It does not launch Grok to replay the scripted tool call. |
+| `codex` | Checks the installed `codex` executable and version, then uses `PolicyAgent` to read its configuration and evaluate rules and hooks. It does not launch Codex to replay the scripted tool call. |
+| `agy` / `antigravity` | Both names select the Antigravity adapter. It checks the `agy` executable and version, then uses `PolicyAgent` to read its configuration and evaluate rules and hooks; it does not launch Antigravity to replay the scripted tool call. |
+
+For Grok, Codex and Antigravity, the result therefore checks constare's interpretation of the supported configuration and policy rules. It is not an end-to-end observation of how the real agent CLI would handle a tool call. Real-binary replay is tracked in [#11 (Grok and Codex)](https://github.com/ramnnn2006/constare/issues/11) and [#12 (Antigravity)](https://github.com/ramnnn2006/constare/issues/12).
+
 ## Development
 
 Set up a checkout and run the same checks CI runs. The commands are in [CONTRIBUTING.md](CONTRIBUTING.md).
