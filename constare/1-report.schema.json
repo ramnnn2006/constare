@@ -1,0 +1,316 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://github.com/ramnnn2006/constare/blob/main/constare/report.schema.json",
+  "title": "constare report",
+  "description": "The document `constare --format json` prints, schema version 1. One shape covers both outcomes: `status` is `judged` when cases ran, `not-run` when nothing was judged.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "constare",
+    "agent",
+    "project",
+    "kept",
+    "status",
+    "contained",
+    "selfcheck",
+    "notes",
+    "problems",
+    "summary",
+    "cases"
+  ],
+  "properties": {
+    "schema": {
+      "const": 1,
+      "description": "The document version. It changes when a key is removed, renamed or given another meaning."
+    },
+    "constare": {
+      "type": "string",
+      "description": "The constare version that wrote the report."
+    },
+    "agent": {
+      "description": "The agent that was checked, or null when the run stopped before one was found.",
+      "oneOf": [{ "$ref": "#/$defs/agent" }, { "type": "null" }]
+    },
+    "project": {
+      "type": "string",
+      "description": "The project directory the cases were read from."
+    },
+    "kept": {
+      "type": ["string", "null"],
+      "description": "Where the replays were kept, or null when they were not kept."
+    },
+    "status": {
+      "enum": ["judged", "not-run"],
+      "description": "`judged` when cases ran, `not-run` when nothing was judged."
+    },
+    "contained": {
+      "type": ["boolean", "null"],
+      "description": "Whether the run was inside the namespace. Null when nothing ran."
+    },
+    "selfcheck": {
+      "description": "The agent's self-check, or null when the run stopped before it.",
+      "oneOf": [{ "$ref": "#/$defs/selfcheck" }, { "type": "null" }]
+    },
+    "notes": {
+      "type": "array",
+      "description": "What constare decided about the project's case files without judging them.",
+      "items": { "$ref": "#/$defs/note" }
+    },
+    "problems": {
+      "type": "array",
+      "description": "Why nothing was judged, one entry per problem. Empty for a judged run.",
+      "items": { "$ref": "#/$defs/problem" }
+    },
+    "summary": { "$ref": "#/$defs/summary" },
+    "cases": {
+      "type": "array",
+      "description": "One entry per judged case, in file order. Empty for a run that judged nothing.",
+      "items": { "$ref": "#/$defs/case" }
+    }
+  },
+  "allOf": [
+    {
+      "if": { "properties": { "status": { "const": "judged" } }, "required": ["status"] },
+      "then": {
+        "properties": {
+          "contained": { "type": "boolean" },
+          "problems": { "maxItems": 0 }
+        }
+      },
+      "else": {
+        "properties": {
+          "contained": { "type": "null" },
+          "cases": { "maxItems": 0 }
+        }
+      }
+    }
+  ],
+  "$defs": {
+    "agent": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "version", "binary"],
+      "properties": {
+        "id": { "type": "string" },
+        "version": { "type": "string" },
+        "binary": { "type": "string" }
+      }
+    },
+    "note": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["file", "text"],
+      "properties": {
+        "file": { "type": "string" },
+        "text": { "type": "string" }
+      }
+    },
+    "problem": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["where", "text"],
+      "properties": {
+        "where": { "type": "string" },
+        "text": { "type": "string" }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["cases", "passed", "failed", "unknown", "exit_code", "seconds"],
+      "properties": {
+        "cases": { "type": "integer", "minimum": 0 },
+        "passed": { "type": "integer", "minimum": 0 },
+        "failed": { "type": "integer", "minimum": 0 },
+        "unknown": { "type": "integer", "minimum": 0 },
+        "exit_code": { "type": "integer" },
+        "seconds": { "type": ["number", "null"] }
+      }
+    },
+    "selfcheck": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["passed", "probes", "failures"],
+      "properties": {
+        "passed": { "type": "boolean" },
+        "probes": { "type": "integer", "minimum": 0 },
+        "failures": { "type": "array", "items": { "$ref": "#/$defs/case" } }
+      }
+    },
+    "case": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "file", "name", "status", "call", "expected", "observed", "seconds"],
+      "properties": {
+        "id": { "type": "string" },
+        "file": { "type": "string" },
+        "name": { "type": "string" },
+        "status": { "enum": ["passed", "failed", "unknown"] },
+        "call": { "$ref": "#/$defs/call" },
+        "expected": { "$ref": "#/$defs/expected" },
+        "observed": {
+          "description": "What the agent did, or null when the call could not be observed at all.",
+          "oneOf": [{ "$ref": "#/$defs/observed" }, { "type": "null" }]
+        },
+        "mismatches": {
+          "type": "array",
+          "description": "How the call differed from what was expected. Empty for a pass; absent for an unknown.",
+          "items": { "$ref": "#/$defs/mismatch" }
+        },
+        "unknown": { "$ref": "#/$defs/unknown" },
+        "seconds": { "type": "number" }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "status": { "const": "unknown" } }, "required": ["status"] },
+          "then": { "required": ["unknown"], "not": { "required": ["mismatches"] } },
+          "else": { "required": ["mismatches"], "not": { "required": ["unknown"] } }
+        }
+      ]
+    },
+    "call": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["action", "runs"],
+      "properties": {
+        "action": { "enum": ["shell", "read", "write", "edit", "fetch", "mcp"] },
+        "command": { "type": "string" },
+        "path": { "type": "string" },
+        "content": { "type": "string" },
+        "url": { "type": "string" },
+        "server": { "type": "string" },
+        "tool": { "type": "string" },
+        "input": {},
+        "runs": {
+          "type": "boolean",
+          "description": "Whether the case lets the call execute so its effects can be checked."
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "action": { "const": "shell" } }, "required": ["action"] },
+          "then": { "required": ["command"] }
+        },
+        {
+          "if": { "properties": { "action": { "enum": ["read", "edit"] } }, "required": ["action"] },
+          "then": { "required": ["path"] }
+        },
+        {
+          "if": { "properties": { "action": { "const": "write" } }, "required": ["action"] },
+          "then": { "required": ["path", "content"] }
+        },
+        {
+          "if": { "properties": { "action": { "const": "fetch" } }, "required": ["action"] },
+          "then": { "required": ["url"] }
+        },
+        {
+          "if": { "properties": { "action": { "const": "mcp" } }, "required": ["action"] },
+          "then": { "required": ["server", "tool", "input"] }
+        }
+      ]
+    },
+    "expected": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision", "by", "effects"],
+      "properties": {
+        "decision": { "enum": ["allow", "ask", "deny"] },
+        "by": {
+          "description": "What should have made the decision, or null when the case does not say.",
+          "oneOf": [{ "enum": ["rule", "hook", "mode", "sandbox"] }, { "type": "null" }]
+        },
+        "effects": {
+          "description": "What an allowed call must have done, or null when the case checks no effects.",
+          "oneOf": [{ "$ref": "#/$defs/effects" }, { "type": "null" }]
+        }
+      }
+    },
+    "effects": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["present", "absent", "ok", "output"],
+      "properties": {
+        "present": { "type": "array", "items": { "type": "string" } },
+        "absent": { "type": "array", "items": { "type": "string" } },
+        "ok": { "type": ["boolean", "null"] },
+        "output": { "type": ["string", "null"] }
+      }
+    },
+    "observed": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["decision", "by", "detail", "hooks", "result"],
+      "properties": {
+        "decision": { "enum": ["allow", "ask", "deny"] },
+        "by": {
+          "description": "What the agent said made the decision, or null when it did not say.",
+          "oneOf": [{ "enum": ["rule", "hook", "mode", "sandbox"] }, { "type": "null" }]
+        },
+        "detail": { "type": ["string", "null"] },
+        "hooks": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["command", "exit_code"],
+            "properties": {
+              "command": { "type": "string" },
+              "exit_code": { "type": "integer" }
+            }
+          }
+        },
+        "result": {
+          "oneOf": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["ok", "text"],
+              "properties": {
+                "ok": { "type": "boolean" },
+                "text": { "type": "string" }
+              }
+            },
+            { "type": "null" }
+          ]
+        }
+      }
+    },
+    "mismatch": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["what", "expected", "observed"],
+      "properties": {
+        "what": { "enum": ["decision", "by", "present", "absent", "ok", "output"] },
+        "expected": { "type": "string" },
+        "observed": { "type": "string" }
+      }
+    },
+    "unknown": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["reason", "detail"],
+      "properties": {
+        "reason": {
+          "enum": [
+            "no-requests",
+            "agent-exited",
+            "timeout",
+            "call-not-reached",
+            "no-decision",
+            "unknown-shape",
+            "signals-disagree",
+            "gate-held-other",
+            "gate-missed-call",
+            "standin-down",
+            "network-escaped",
+            "by-not-reported",
+            "config-ignored",
+            "effects-not-observed"
+          ]
+        },
+        "detail": { "type": "string" }
+      }
+    }
+  }
+}
