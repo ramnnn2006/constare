@@ -60,6 +60,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     else:
         visible = raw
 
+    if visible and visible[0] == "init":
+        return _run_init(visible[1:])
+
     if "-h" in visible or "--help" in visible:
         from .agents import AGENTS
         from .casefile import CASES_DIR
@@ -135,6 +138,52 @@ def main(argv: Sequence[str] | None = None) -> int:
         traceback.print_exc()
         print("constare: stopped by an unexpected error; nothing was judged", file=sys.stderr)
         return 3
+
+
+def _run_init(argv: Sequence[str]) -> int:
+    """Scaffold starter `constare/*.toml` files from `.claude/settings*.json`."""
+    parser = argparse.ArgumentParser(
+        prog="constare init",
+        description="Scaffold starter constare/*.toml case files from .claude/settings.json.",
+    )
+    parser.add_argument(
+        "--project",
+        metavar="DIR",
+        type=Path,
+        help="the repository to scaffold (default: the git root)",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="overwrite existing constare/*.toml files",
+    )
+    try:
+        args = parser.parse_args(argv)
+    except SystemExit as stopped:
+        return 0 if stopped.code == 0 else 3
+
+    if args.project is not None and not args.project.is_dir():
+        print(f"constare: --project {args.project} is not a directory", file=sys.stderr)
+        return 3
+
+    from .scaffold import InitError, scaffold
+
+    try:
+        project = host_from_environment(args.project).project
+        result = scaffold(project, force=args.force)
+    except InitError as error:
+        print(f"constare init: {error}", file=sys.stderr)
+        return 3
+    except (Exception, KeyboardInterrupt):
+        traceback.print_exc()
+        print("constare: stopped by an unexpected error; nothing was judged", file=sys.stderr)
+        return 3
+
+    noun = "case" if result.case_count == 1 else "cases"
+    for path in result.created:
+        rel = path.relative_to(project).as_posix()
+        print(f"created {rel} ({result.case_count} {noun})")
+    return 0
 
 
 def host_from_environment(project: Path | None) -> Host:
