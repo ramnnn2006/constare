@@ -304,6 +304,26 @@ On Linux, when `bwrap` can start a namespace, constare re-executes into it after
 
 The header says `contained`, or `not contained (reason)`. Verdicts are the same either way. Cases with `effects` are refused when the run is not contained unless you pass `--uncontained`.
 
+#### Running with `bwrap` on Ubuntu 24.04 and CI runners
+
+Ubuntu 24.04 enables `kernel.apparmor_restrict_unprivileged_userns=1` by default, which can cause `bwrap` to fail with `setting up uid map: Permission denied` or `No permissions to create a new namespace` and fall back to `not contained`.
+
+On GitHub Actions (`ubuntu-24.04` / `ubuntu-latest`) or other Ubuntu 24.04 CI runners that run `effects` cases:
+
+1. Install `bubblewrap`:
+   ```sh
+   sudo apt-get update && sudo apt-get install -y bubblewrap
+   ```
+2. If `bwrap` is still blocked by AppArmor, reload Ubuntu's packaged `bwrap` AppArmor profile:
+   ```sh
+   sudo apparmor_parser -r /etc/apparmor.d/bwrap
+   ```
+3. On ephemeral CI runners without `/etc/apparmor.d/bwrap`, allow unprivileged user namespaces for the runner session:
+   ```sh
+   sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+   ```
+4. In locked-down container environments where user namespaces cannot be enabled, pass `--uncontained` explicitly if you accept running `effects` cases without namespace isolation.
+
 ## When constare cannot tell
 
 constare never reports a pass it did not observe. If the agent's report of a decision is missing, has a shape constare does not know, or disagrees with the agent's other signals, the case is `unknown`, never `pass`:

@@ -54,3 +54,43 @@ jobs:
               names = [path.name for path in (agent_root / "selfcheck").iterdir() if path.name.endswith(".toml")]
               assert names, f"missing selfcheck toml for {agent}"
           PY
+
+  containment:
+    name: Bubblewrap containment (Ubuntu 24.04)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install bubblewrap and pytest
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          python -m pip install pytest==9.2.0
+      - name: Configure unprivileged user namespaces if restricted by AppArmor
+        run: |
+          echo "apparmor_restrict_unprivileged_userns=$(sysctl -n kernel.apparmor_restrict_unprivileged_userns 2>/dev/null || echo unavailable)"
+          if ! bwrap --ro-bind / / --unshare-user --unshare-net -- true 2>/dev/null; then
+            if [ -f /etc/apparmor.d/bwrap ]; then
+              sudo apparmor_parser -r /etc/apparmor.d/bwrap
+            fi
+          fi
+          if ! bwrap --ro-bind / / --unshare-user --unshare-net -- true 2>/dev/null; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+      - name: Verify constare containment probe succeeds
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          from constare import containment
+          from constare.cli import host_from_environment
+
+          result = containment.probe(host_from_environment(None))
+          assert isinstance(result, Path), f"expected usable bwrap Path, got {result!r}"
+          print(f"containment.probe succeeded: {result}")
+          PY
+      - name: Run bwrap containment tests
+        run: python -m pytest tests/test_containment.py -v -rs
