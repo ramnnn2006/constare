@@ -12,6 +12,8 @@
 - Trimmed sdist contents, added Python 3.11-3.14 classifiers, updated CI/release workflows, removed `issue-check.yml`, `issue-commands.yml`, `stale-assignments.yml`, and `pr-check.yml`, and cut down docs and templates.
 - Added the `bwrap-containment` CI matrix job (`ubuntu-24.04` and `ubuntu-latest`) and Ubuntu 24.04 AppArmor profile instructions (from PR #32, with pinned action SHAs and `pip install -e ".[dev]"`).
 
+macOS runs can now contain execution with `sandbox-exec` instead of requiring `--uncontained`.
+
 ## 0.1.0
 
 Checks Claude Code permission rules, hooks, modes, and sandbox settings from case files. Replays each call into the real `claude` binary against a scripted model. Needs no API key. The same case files can target grok, codex, and antigravity (agy). `--no-cache` ignores a cached self-check result.
