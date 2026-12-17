@@ -10,6 +10,8 @@ An unknown `--agent` name suggests the closest known agent when there is a close
 
 Importing the CLI no longer requires the POSIX-only `fcntl` module.
 
+macOS runs can now contain execution with `sandbox-exec` instead of requiring `--uncontained`.
+
 ## 0.1.0
 
 Checks Claude Code permission rules, hooks, modes, and sandbox settings from case files. Replays each call into the real `claude` binary against a scripted model. Needs no API key. The same case files can target grok, codex, and antigravity (agy). `--no-cache` ignores a cached self-check result.
