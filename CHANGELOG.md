@@ -4,6 +4,8 @@
 
 <!-- Add user-visible changes here (one concise sentence), never under an already-released version below. -->
 
+Empty or whitespace-only `[replay].mode` values are rejected while parsing case files.
+
 `constare --format json` ships a JSON Schema for schema 1 at `constare/report.schema.json`, and a test validates every document against it.
 
 `-q` / `--quiet` omits passing rows and all-passing file sections from human output.

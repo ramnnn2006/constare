@@ -513,6 +513,20 @@ def test_errors_from_every_file_are_returned_together(tmp_path: Path) -> None:
     assert [e.file.name for e in result] == ["a.toml", "b.toml"]
 
 
+@pytest.mark.parametrize("mode", ["", "   "])
+def test_empty_or_whitespace_replay_mode_is_rejected(tmp_path: Path, mode: str) -> None:
+    write(
+        tmp_path,
+        "constare/c.toml",
+        f'[replay]\nmode = "{mode}"\n[[case]]\nname = "a"\nshell = "ls"\nexpect = "allow"\n',
+    )
+
+    result = load([], tmp_path)
+
+    assert isinstance(result, list)
+    assert any(e.where == "[replay].mode" and "non-empty" in e.message for e in result)
+
+
 @pytest.mark.parametrize(
     "url",
     [

@@ -246,8 +246,8 @@ def parse_replay(table: object, file: PurePosixPath) -> ReplaySettings | list[Ca
             layers.append(layer)
 
     mode = table.get("mode", DEFAULT_MODE)
-    if not isinstance(mode, str):
-        at("[replay].mode")("must be a string")
+    if not isinstance(mode, str) or not mode.strip():
+        at("[replay].mode")("must be a non-empty string")
 
     include: list[SourcePath] = []
     for text in _strings(table.get("include", []), at("[replay].include")):
