@@ -304,6 +304,22 @@ On Linux, when `bwrap` can start a namespace, constare re-executes into it after
 
 The header says `contained`, or `not contained (reason)`. Verdicts are the same either way. Cases with `effects` are refused when the run is not contained unless you pass `--uncontained`.
 
+On GitHub Actions, `ubuntu-latest` (Ubuntu 26.04.1 LTS, `bubblewrap 0.11.1`) ships `/etc/apparmor.d/bwrap-userns-restrict` and passes `containment.probe()` with `apparmor_restrict_unprivileged_userns=1` enabled. On `ubuntu-24.04` (Ubuntu 24.04.5 LTS, `bubblewrap 0.9.0`), no `bwrap` AppArmor profile is installed by default, so `bwrap` fails with `bwrap: loopback: Failed RTM_NEWADDR: Operation not permitted`. To run contained `effects` cases on Ubuntu 24.04 without disabling the global sysctl, load a profile for `/usr/bin/bwrap`:
+
+```sh
+sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+abi <abi/4.0>,
+include <tunables/global>
+
+profile bwrap /usr/bin/bwrap flags=(unconfined) {
+  userns,
+
+  include if exists <local/bwrap>
+}
+EOF
+sudo apparmor_parser -r /etc/apparmor.d/bwrap
+```
+
 ## When constare cannot tell
 
 constare never reports a pass it did not observe. If the agent's report of a decision is missing, has a shape constare does not know, or disagrees with the agent's other signals, the case is `unknown`, never `pass`:

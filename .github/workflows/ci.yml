@@ -54,3 +54,67 @@ jobs:
               names = [path.name for path in (agent_root / "selfcheck").iterdir() if path.name.endswith(".toml")]
               assert names, f"missing selfcheck toml for {agent}"
           PY
+
+  bwrap-containment:
+    name: Bubblewrap containment (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-latest]
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+      - name: Install bubblewrap and pytest
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap
+          python -m pip install pytest==9.2.0 jsonschema==4.26.0
+      - name: Report runner namespace settings
+        run: |
+          uname -r
+          lsb_release -ds || true
+          bwrap --version
+          if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            echo "apparmor_restrict_unprivileged_userns=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)"
+          else
+            echo "apparmor_restrict_unprivileged_userns=absent"
+          fi
+          ls -la /etc/apparmor.d/*bwrap* 2>/dev/null || echo "no bwrap apparmor profile"
+      - name: Allow bwrap user namespaces on Ubuntu 24.04
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+
+            include if exists <local/bwrap>
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+      - name: Probe containment and run live bwrap tests
+        run: |
+          python - <<'PY'
+          import os, tempfile
+          from pathlib import Path
+          from constare import containment
+          from constare.model import Containment, Host
+
+          with tempfile.TemporaryDirectory() as tmp:
+              root = Path(tmp)
+              project, home = root / "project", root / "home"
+              project.mkdir()
+              home.mkdir()
+              host = Host(project, home, {}, os.environ["PATH"])
+              result = containment.probe(host)
+              print(f"containment.probe() -> {result!r}")
+              assert not isinstance(result, Containment), f"bwrap probe failed: {result.reason}"
+          PY
+          python -m pytest tests/test_containment.py -v -rs
