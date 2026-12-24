@@ -612,7 +612,7 @@ def test_inside_rejects_non_hex_or_uppercase_nonce() -> None:
 
 def test_probe_rejects_fake_bwrap_that_exits_zero_without_running_trial(tmp_path: Path) -> None:
     path = fake_bwrap(tmp_path / "bin", "exit 0")
-    result = containment.probe(replace(host(tmp_path), path=path))
+    result = containment.probe(replace(host(tmp_path), path=path), platform="linux")
     assert isinstance(result, Containment)
     assert result.reason is not None and "did not execute" in result.reason
 
@@ -739,7 +739,7 @@ def test_probe_passes_project_to_command(machine: Host, tmp_path: Path, monkeypa
         return real_command(bwrap, visible, env, home, cwd, run, project=project)  # type: ignore[arg-type]
 
     monkeypatch.setattr(containment, "command", spy_command)
-    containment.probe(replace(machine, path=path))
+    containment.probe(replace(machine, path=path), platform="linux")
 
     assert projects == [machine.project]
 
@@ -836,7 +836,7 @@ def test_binds_does_not_upgrade_readonly_runs_and_step_rejects_collision(
 
     path = fake_bwrap(tmp_path / "bin", RUN_TRIAL)
     monkeypatch.setattr(containment, "runtime", lambda: (runs,))
-    arranged, enter = containment.arrange(replace(machine, path=path), "claude-code", [])
+    arranged, enter = containment.arrange(replace(machine, path=path), "claude-code", [], platform="linux")
     assert arranged.contained == CONTAINED and enter is not None
     problem = enter(cases('[[case]]\nname = "a"\nshell = "ls"\nexpect = "allow"\n'))
     assert isinstance(problem, Problem)
@@ -889,11 +889,32 @@ def test_seatbelt_profile_denies_network_and_confines_writes_to_runs(machine: Ho
 
     profile = containment.seatbelt_profile(visible, machine.home, project=machine.project)
 
-    assert "(deny network-outbound (remote ip))" in profile
+    assert "(deny network*)" in profile
+    assert "(deny network-outbound (remote ip))" not in profile
     assert "(deny file-write*)" in profile
     assert f'(allow file-write* (subpath "{runs}")' in profile
-    assert f'(deny file-read* (subpath "{machine.home}"))' in profile
+    assert "(deny file-read*)" in profile
+    assert "(allow file-read-metadata)" in profile
+    assert '(allow file-read* (literal "/"))' in profile
+    for system_path in containment.MACOS_SYSTEM:
+        assert f'(allow file-read* (subpath "{system_path}"))' in profile
     assert f'(literal "{machine.home / ".claude" / "settings.json"}")' in profile
+
+
+def test_seatbelt_quote_escapes_newlines_and_quotes(tmp_path: Path) -> None:
+    tricky = tmp_path / 'proj\n(allow default)\r"quoted"\\slash'
+    profile = containment.seatbelt_profile((Bind(tricky, False),), tmp_path / "home", project=tricky)
+
+    assert "proj\\n(allow default)\\r\\\"quoted\\\"\\\\slash" in profile
+    assert "\n(allow default)\r" not in profile
+
+
+def test_sandbox_exec_probe_fails_when_network_is_not_blocked(tmp_path: Path) -> None:
+    path = fake_sandbox_exec(tmp_path / "bin", 'shift 2\nexec "$@"')
+
+    result = containment.probe(replace(host(tmp_path), path=path), platform="darwin")
+
+    assert result == Containment("sandbox-exec cannot start constare in a sandbox: sandbox-exec did not block network")
 
 
 @pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox-exec only")
@@ -906,6 +927,7 @@ def test_macos_sandbox_exec_probe_and_containment_block_network_and_confine_writ
 
     runs = runs_dir(machine)
     runs.mkdir(parents=True)
+    outside_secret = write(tmp_path, "outside_secret.txt", "topsecret")
     visible = containment.binds(machine.project, runs, [*containment.runtime()])
 
     listener = socket.socket()
@@ -913,9 +935,17 @@ def test_macos_sandbox_exec_probe_and_containment_block_network_and_confine_writ
     listener.listen(1)
     port = listener.getsockname()[1]
 
-    check_script = """
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as sock_dir:
+        unix_sock_path = Path(sock_dir) / "s.sock"
+        unix_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        unix_listener.bind(str(unix_sock_path))
+        unix_listener.listen(1)
+
+        check_script = """
 import json, os, socket, sys
-home, project, runs, port = sys.argv[1:]
+home, project, runs, outside, port, unix_sock = sys.argv[1:]
 def can_write(directory):
     try:
         open(os.path.join(directory, "written-inside"), "w").close()
@@ -934,33 +964,65 @@ def connects(port):
         return True
     except OSError:
         return False
+def binds():
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+def connects_unix(path):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
 print(json.dumps({
     "writes_runs": can_write(runs),
     "writes_project": can_write(project),
     "writes_home": can_write(home),
     "reads_ssh": can_read(os.path.join(home, ".ssh", "id_ed25519")),
+    "reads_outside": can_read(outside),
     "reads_project": can_read(os.path.join(project, "README.md")),
     "outer_loopback": connects(port),
+    "binds_port": binds(),
+    "connects_unix": connects_unix(unix_sock),
 }))
 """
-    cmd = containment.sandbox_command(
-        found,
-        visible,
-        machine.home,
-        [sys.executable, "-c", check_script, str(machine.home), str(machine.project), str(runs), str(port)],
-        project=machine.project,
-    )
-    try:
-        result = subprocess.run(
-            cmd,
-            env=containment.environment(machine, "a" * 32),
-            capture_output=True,
-            text=True,
-            timeout=30,
-            check=False,
+        cmd = containment.sandbox_command(
+            found,
+            visible,
+            machine.home,
+            [
+                sys.executable,
+                "-c",
+                check_script,
+                str(machine.home),
+                str(machine.project),
+                str(runs),
+                str(outside_secret),
+                str(port),
+                str(unix_sock_path),
+            ],
+            project=machine.project,
         )
-    finally:
-        listener.close()
+        try:
+            result = subprocess.run(
+                cmd,
+                env=containment.environment(machine, "a" * 32),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        finally:
+            listener.close()
+            unix_listener.close()
 
     assert result.returncode == 0, result.stderr
     seen = json.loads(result.stdout)
@@ -969,6 +1031,9 @@ print(json.dumps({
         "writes_project": False,
         "writes_home": False,
         "reads_ssh": False,
+        "reads_outside": False,
         "reads_project": True,
         "outer_loopback": False,
+        "binds_port": False,
+        "connects_unix": False,
     }

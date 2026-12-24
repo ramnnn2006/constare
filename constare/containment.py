@@ -28,6 +28,8 @@ PROBE_TIMEOUT = 10.0
 
 SYSTEM = ("/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64")
 _SYSTEM_PATHS = tuple(Path(d) for d in SYSTEM)
+MACOS_SYSTEM = ("/System", "/usr", "/bin", "/sbin", "/Library", "/private/etc", "/private/var/db", "/dev")
+"""Visible read-only inside a macOS Seatbelt sandbox."""
 EMPTY = ("/tmp", "/home", "/run", "/var")
 ISOLATION = ("--unshare-net", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session")
 KEPT_VARIABLES = ("XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "NO_COLOR")
@@ -82,7 +84,7 @@ def inside(env: Mapping[str, str], argv: Sequence[str]) -> bool:
 
 
 def probe(host: Host, platform: str = sys.platform) -> Path | Containment:
-    """Find `bwrap` (Linux) or `sandbox-exec` (macOS) on `host.path` and verify it can start constare inside a namespace."""
+    """Find `bwrap` (Linux) or `sandbox-exec` (macOS) and verify it can start constare."""
     if platform.startswith("linux"):
         return _probe_bwrap(host)
     if platform == "darwin":
@@ -124,7 +126,19 @@ def _probe_sandbox_exec(host: Host) -> Path | Containment:
     sandbox_exec = Path(os.path.realpath(found))
     visible = [bind for bind in binds(host.project, runs_dir(host), runtime()) if not bind.writable]
     env = environment(host, secrets.token_hex(16))
-    trial = [sys.executable, "-S", "-c", "import constare.version"]
+    trial_script = (
+        "import constare.version, socket, sys\n"
+        "s = socket.socket()\n"
+        "try:\n"
+        "    s.bind(('127.0.0.1', 0))\n"
+        "except OSError:\n"
+        "    pass\n"
+        "else:\n"
+        "    sys.exit('sandbox-exec did not block network')\n"
+        "finally:\n"
+        "    s.close()\n"
+    )
+    trial = [sys.executable, "-S", "-c", trial_script]
     try:
         result = subprocess.run(
             sandbox_command(sandbox_exec, visible, host.home, trial, project=host.project),
@@ -228,7 +242,7 @@ def command(
 
 
 def _seatbelt_quote(value: str) -> str:
-    return value.replace("\\", "\\\\").replace('"', '\\"')
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
 
 
 def _seatbelt_filter(path: Path) -> str:
@@ -237,21 +251,22 @@ def _seatbelt_filter(path: Path) -> str:
 
 
 def seatbelt_profile(visible: Sequence[Bind], home: Path, project: Path | None = None) -> str:
-    """Build a macOS Seatbelt profile that blocks outbound IP networking and restricts writes to `runs`."""
-    home_real = Path(os.path.realpath(home))
-    home_paths = dict.fromkeys((home, home_real))
+    """Build a macOS Seatbelt profile that blocks networking and confines reads/writes to system and bound paths."""
+    pkg_parent_targets = dict.fromkeys((PACKAGE.parent, Path(os.path.realpath(PACKAGE.parent))))
+    pkg_parent_filters = " ".join(f'(literal "{_seatbelt_quote(str(target))}")' for target in pkg_parent_targets)
     lines = [
         "(version 1)",
         "(allow default)",
-        "(deny network-outbound (remote ip))",
+        "(deny network*)",
         "(deny file-write*)",
         '(allow file-write* (literal "/dev/null") (literal "/dev/zero")',
         '  (literal "/dev/tty") (literal "/dev/dtracehelper"))',
+        "(deny file-read*)",
+        "(allow file-read-metadata)",
+        '(allow file-read* (literal "/"))',
+        *(f'(allow file-read* (subpath "{_seatbelt_quote(path)}"))' for path in MACOS_SYSTEM),
+        f"(allow file-read* {pkg_parent_filters})",
     ]
-    for path in home_paths:
-        quoted = _seatbelt_quote(str(path))
-        lines.append(f'(deny file-read* (subpath "{quoted}"))')
-        lines.append(f'(allow file-read-metadata (subpath "{quoted}"))')
 
     for bind in visible:
         if _unsafe_mount(bind.path, bind.writable, home, project) is not None:
