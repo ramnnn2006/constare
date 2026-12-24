@@ -56,8 +56,12 @@ jobs:
           PY
 
   bwrap-containment:
-    name: Bubblewrap containment (Ubuntu)
-    runs-on: ubuntu-latest
+    name: Bubblewrap containment (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-latest]
     steps:
       - uses: actions/checkout@v7
         with:
