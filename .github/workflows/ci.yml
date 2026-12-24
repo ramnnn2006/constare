@@ -84,6 +84,21 @@ jobs:
           else
             echo "apparmor_restrict_unprivileged_userns=absent"
           fi
+          ls -la /etc/apparmor.d/*bwrap* 2>/dev/null || echo "no bwrap apparmor profile"
+      - name: Allow bwrap user namespaces on Ubuntu 24.04
+        if: matrix.os == 'ubuntu-24.04'
+        run: |
+          sudo tee /etc/apparmor.d/bwrap >/dev/null <<'EOF'
+          abi <abi/4.0>,
+          include <tunables/global>
+
+          profile bwrap /usr/bin/bwrap flags=(unconfined) {
+            userns,
+
+            include if exists <local/bwrap>
+          }
+          EOF
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
       - name: Probe containment and run live bwrap tests
         run: |
           python - <<'PY'
