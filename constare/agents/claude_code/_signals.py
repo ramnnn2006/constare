@@ -283,12 +283,20 @@ def _missing_tool(result: ToolResult | None, name: str) -> bool:
     return re.search(rf"{re.escape(prefix)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])", result.text) is not None
 
 
+def _target_unavailable(metas: Sequence[Mapping[str, Any]]) -> bool:
+    if not metas:
+        return True
+    if len(metas) != 1:
+        return False
+    return {k: v for k, v in metas[0].items() if k != "id"} == {"call_ended": "target_unavailable"}
+
+
 def _removed(call: ToolCall, stream: _Stream) -> bool:
     return (
         call.name in BUILT_IN
         and bool(stream.tools)
         and call.name not in stream.tools
-        and not stream.metas
+        and _target_unavailable(stream.metas)
         and not stream.asked
         and stream.denials is not None
         and call.id not in stream.denials
@@ -314,7 +322,7 @@ def _removed_tool(call: ToolCall, facts: RunFacts, stream: _Stream) -> Reading |
         )
     result = stream.result
     if (
-        stream.metas
+        not _target_unavailable(stream.metas)
         or stream.asked
         or not stream.tools
         or call.name in stream.tools

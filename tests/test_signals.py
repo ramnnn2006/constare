@@ -241,6 +241,30 @@ def test_a_built_in_tool_the_configuration_removed_reads_as_denied_by_a_rule() -
     assert reading.detail is not None and "No such tool available: Write" in reading.detail
 
 
+def test_a_removed_tool_with_target_unavailable_meta_reads_as_denied() -> None:
+    call, facts = recording("other/tool-removed-by-a-deny-rule")
+
+    def with_meta(event: dict[str, Any]) -> dict[str, Any]:
+        if event.get("type") == "user":
+            return {**event, "tool_result_meta": [{"id": call.id, "call_ended": "target_unavailable"}]}
+        return event
+
+    reading = seen(read(call, edited(facts, with_meta), FILE))
+
+    assert (reading.decision, reading.by, reading.result) == (Decision.DENY, Mechanism.RULE, None)
+
+
+def test_a_removed_tool_with_extra_meta_fields_is_unknown_shape() -> None:
+    call, facts = recording("other/tool-removed-by-a-deny-rule")
+
+    def with_meta(event: dict[str, Any]) -> dict[str, Any]:
+        if event.get("type") == "user":
+            return {**event, "tool_result_meta": [{"id": call.id, "call_ended": "target_unavailable", "extra": 1}]}
+        return event
+
+    assert unseen(read(call, edited(facts, with_meta), FILE)).reason == UnseenReason.UNKNOWN_SHAPE
+
+
 def test_a_result_without_a_decision_is_not_read() -> None:
     call, facts = recording("core/read-allowed-by-mode")
 
