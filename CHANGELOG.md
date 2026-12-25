@@ -2,17 +2,15 @@
 
 ## Unreleased
 
-<!-- Add user-visible changes here (one concise sentence), never under an already-released version below. -->
-
-Empty or whitespace-only `[replay].mode` values are rejected while parsing case files.
-
-`constare --format json` ships a JSON Schema for schema 1 at `constare/report.schema.json`, and a test validates every document against it.
-
-`-q` / `--quiet` omits passing rows and all-passing file sections from human output.
-
-An unknown `--agent` name suggests the closest known agent when there is a close match, regardless of letter case.
-
-Importing the CLI no longer requires the POSIX-only `fcntl` module.
+- Removed the simulated `grok`, `codex`, and `antigravity` (`agy`) adapters and `constare.policy`; only `claude-code` ships now.
+- Added `-q` / `--quiet` to omit passing rows and all-passing file sections from human output.
+- Added `constare/report.schema.json` for JSON report schema 1.
+- Rejected empty or whitespace-only `[replay].mode` values during case parsing.
+- Unknown `--agent` names now suggest the closest match case-insensitively.
+- Dropped the top-level `fcntl` import in the CLI; `workspace.Runs` rejects symlinked lock files and cleans up on lock failure.
+- Tightened CLI, model, judge, containment, proxy, and MCP stand-in validation (flag parsing, non-UTF-8 stdout, sanitized stderr, non-empty `NO_COLOR`, immutable mappings, `lexists` checks, namespace checks, and proxy/MCP parsing limits).
+- Trimmed sdist contents, added Python 3.11-3.14 classifiers, updated CI/release workflows, removed `issue-check.yml`, `issue-commands.yml`, `stale-assignments.yml`, and `pr-check.yml`, and cut down docs and templates.
+- Added the `bwrap-containment` CI matrix job (`ubuntu-24.04` and `ubuntu-latest`) and Ubuntu 24.04 AppArmor profile instructions (from PR #32, with pinned action SHAs and `pip install -e ".[dev]"`).
 
 ## 0.1.0
 

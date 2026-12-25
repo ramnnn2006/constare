@@ -1,19 +1,19 @@
 name: Bug
-description: A constare command did something you did not expect.
+description: A constare command did something unexpected.
 labels: ["bug"]
 body:
   - type: input
     id: version
     attributes:
       label: Version
-      description: The first line of the report. It starts with the constare version and names the agent version.
+      description: First line of the report (agent version is omitted on pre-probe exit-3 failures).
     validations:
       required: true
   - type: dropdown
     id: exit
     attributes:
       label: Exit code
-      description: 0 every case passed, 1 a case failed, 2 a case is unknown, 3 nothing was judged.
+      description: 0 passed, 1 failed, 2 unknown, 3 not run.
       options:
         - "0"
         - "1"
@@ -25,34 +25,34 @@ body:
     id: contained
     attributes:
       label: Containment
-      description: Copy the contained phrase from the report header.
+      description: Containment phrase from the report header, if printed.
     validations:
-      required: true
+      required: false
   - type: textarea
     id: command
     attributes:
       label: Command
-      description: The constare command you ran.
+      description: Command you ran.
     validations:
       required: true
   - type: textarea
     id: output
     attributes:
       label: Output
-      description: Paste the report. Delete home directory paths, the agent binary path, and secrets.
+      description: Report output. Strip home paths, agent binary path, and secrets.
     validations:
       required: true
   - type: textarea
     id: expected
     attributes:
       label: Expected
-      description: What you expected the report to say.
+      description: What you expected instead.
     validations:
       required: true
   - type: textarea
     id: case
     attributes:
       label: Case
-      description: Paste the case file when the report judged one. Delete secrets, tokens, and home directory paths.
+      description: Case file, if relevant. Strip secrets and home paths.
     validations:
       required: false

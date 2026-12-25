@@ -1,5 +1,5 @@
 name: Discussion
-description: Permission design, the namespace, or the meaning of a reported decision. Discuss this before writing code.
+description: Permission design, namespace isolation, or decision semantics. Discuss before coding.
 labels: ["discussion"]
 body:
   - type: dropdown
@@ -16,6 +16,6 @@ body:
     id: proposal
     attributes:
       label: Proposal
-      description: The behavior you want discussed. Do not paste a patch.
+      description: Behavior to discuss. No patches.
     validations:
       required: true

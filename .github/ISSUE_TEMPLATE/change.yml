@@ -1,25 +1,25 @@
 name: Small change
-description: A docs fix or a test for behavior that already exists.
+description: Docs fix or test for existing behavior.
 labels: ["small-change"]
 body:
   - type: input
     id: file
     attributes:
       label: File
-      description: The file you want to change.
+      description: File to change.
     validations:
       required: true
   - type: textarea
     id: check
     attributes:
       label: Check
-      description: The command that should pass after the change.
+      description: Command that should pass after the change.
     validations:
       required: true
   - type: textarea
     id: proof
     attributes:
       label: Proof
-      description: The command you ran and the output that shows the current behavior. For a docs fix, quote the sentence that disagrees with that output. Delete home directory paths and secrets.
+      description: Command and output showing current behavior (or the doc sentence that disagrees). Strip home paths and secrets.
     validations:
       required: true
