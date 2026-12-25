@@ -2,22 +2,27 @@
 
 from __future__ import annotations
 
+import json
 import os
 from collections.abc import Sequence
 from dataclasses import replace
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
 from constare import check
-from constare.agents import AGENTS, capabilities
+from constare.agents import AGENTS, BatchAgent, CacheableAgent, capabilities
 from constare.casefile import parse_target
 from constare.model import (
     CONTAINED,
     AgentInfo,
     Case,
+    CaseId,
+    Containment,
     Decision,
+    Edit,
     ExitCode,
+    ExpectAllow,
     Failed,
     Host,
     Layer,
@@ -26,16 +31,32 @@ from constare.model import (
     NotRun,
     Passed,
     Problem,
+    Read,
     Reading,
+    ReplayPath,
+    ReplaySettings,
     Report,
+    Root,
     Seen,
+    SourcePath,
     ToolResult,
     Unknown,
     Unseen,
     UnseenReason,
+    Write,
 )
-from constare.replay import plan, select_probes
-from constare.workspace import Workspace, runs_dir
+from constare.replay import (
+    _is_readonly,
+    _selfcheck_cache_key,
+    _work_units,
+    cache_dir,
+    in_configured_modes,
+    plan,
+    run,
+    run_selfcheck,
+    select_probes,
+)
+from constare.workspace import Runs, Workspace, runs_dir
 
 from .scripted import SELFCHECK, Scripted, answer
 from .support import cases, host, write
@@ -244,7 +265,7 @@ def test_an_include_that_is_not_a_regular_file_is_refused(machine: Host, agent: 
     assert agent.replayed == []
 
 
-def test_a_fixture_inside_another_fixture_is_refused(machine: Host, agent: Scripted) -> None:
+def test_an_action_inside_a_fixture_is_refused(machine: Host, agent: Scripted) -> None:
     text = '[fixtures]\n"docs" = "not a directory\\n"\n' + one("a", 'read = "docs/a.txt"\nexpect = "ask"')
     write(machine.project, "constare/a.toml", text)
 
@@ -529,16 +550,6 @@ def test_plan_rejects_include_file_conflicts_symlink_fifo_and_readonly_overwrite
         (machine.project / "ro.txt").chmod(0o644)
 
 
-@pytest.mark.parametrize("jobs", [0, -5])
-def test_non_positive_jobs_are_refused(machine: Host, agent: Scripted, jobs: int) -> None:
-    write(machine.project, "constare/a.toml", one("a", 'shell = "ls"\nexpect = "allow"'))
-
-    problems = not_run(check([], machine, agent="scripted", jobs=jobs))
-
-    assert problems[0][0] == "--jobs"
-    assert agent.replayed == []
-
-
 def _ran(case: Case) -> Reading:
     reading = answer(case)
     if case.checks_effects and isinstance(reading, Seen) and reading.decision is Decision.ALLOW:
@@ -550,6 +561,7 @@ class BatchAndCacheScripted(Scripted):
     def __init__(self, selfcheck: Path) -> None:
         super().__init__(selfcheck, _ran)
         self.batches: list[list[str]] = []
+        self.batch_infos: list[AgentInfo | None] = []
         self.cache_token: str | None = "v1"
 
     def cache_key(self, info: AgentInfo, probes: Sequence[Case]) -> str | None:
@@ -558,15 +570,17 @@ class BatchAndCacheScripted(Scripted):
     def replay_batch(
         self,
         ws: Workspace,
-        batch_cases: Sequence[Case],
+        cases: Sequence[Case],
         layers: tuple[Layer, ...],
         mode: str,
         *,
+        info: AgentInfo | None = None,
         timeout: float | None = None,
     ) -> list[Reading]:
         with self._lock:
-            self.batches.append([c.id for c in batch_cases])
-        return [self.answer(c) for c in batch_cases]
+            self.batches.append([c.id for c in cases])
+            self.batch_infos.append(info)
+        return [self.answer(c) for c in cases]
 
 
 def test_replay_batch_groups_compatible_cases_and_selfcheck_cache_hits_and_bypasses(
@@ -581,7 +595,9 @@ def test_replay_batch_groups_compatible_cases_and_selfcheck_cache_hits_and_bypas
         + one("probe write", 'write = "y.txt"\nexpect = "ask"'),
     )
     batched = BatchAndCacheScripted(tmp_path / "selfcheck")
+    batched.info = AgentInfo("scripted", "1.2.3", write(tmp_path, "bin/scripted", "fake"))
     monkeypatch.setitem(AGENTS, "scripted", lambda host: batched)
+    assert isinstance(batched, BatchAgent) and isinstance(batched, CacheableAgent)
 
     write(
         machine.project,
@@ -598,6 +614,7 @@ def test_replay_batch_groups_compatible_cases_and_selfcheck_cache_hits_and_bypas
     assert isinstance(first, Report)
     assert [v.case.name for v in first.verdicts] == ["s1", "s2", "r1", "e1", "w_claude", "eff"]
     assert ["constare/a.toml::s1", "constare/a.toml::s2", "constare/a.toml::r1"] in batched.batches
+    assert batched.batch_infos and all(seen_info == batched.info for seen_info in batched.batch_infos)
     assert "constare/a.toml::e1" in batched.replayed
     assert "constare/a.toml::w_claude" in batched.replayed
     assert "constare/a.toml::eff" in batched.replayed
@@ -623,9 +640,10 @@ def test_replay_batch_groups_compatible_cases_and_selfcheck_cache_hits_and_bypas
     assert isinstance(unkeyed, Report)
     assert any(b[0].startswith("selfcheck/") for b in batched.batches)
 
-    cache_dir = runs_dir(machine) / ".selfcheck-cache"
-    assert cache_dir.is_dir()
-    for cache_file in cache_dir.glob("*.json"):
+    cached_dir = cache_dir(machine)
+    assert cached_dir.is_dir()
+    assert not cached_dir.is_relative_to(runs_dir(machine))
+    for cache_file in cached_dir.glob("*.json"):
         cache_file.write_text("[]", encoding="utf-8")
     batched.batches.clear()
     corrupt_cache = check([], machine, agent="scripted", allow_uncontained=True)
@@ -670,3 +688,400 @@ def test_plan_rejects_readonly_include_dir_and_write_edit_through_included_symli
         assert all("symlink" in text for _, text in problems)
     finally:
         ro_dir.chmod(0o755)
+
+
+def test_enter_returning_problem_stops_run_and_none_proceeds(machine: Host, agent: Scripted) -> None:
+    write(machine.project, "constare/a.toml", one("a", 'shell = "ls"\nexpect = "allow"'))
+
+    problems = not_run(check([], machine, agent="scripted", enter=lambda _: Problem("namespace", "denied")))
+    assert problems == [("namespace", "denied")]
+    assert agent.replayed == []
+
+    entered: list[int] = []
+
+    def record_enter(cs: Sequence[Case]) -> Problem | None:
+        entered.append(len(cs))
+        return None
+
+    outcome = check([], machine, agent="scripted", enter=record_enter)
+    assert isinstance(outcome, Report)
+    assert entered == [1]
+
+
+def test_select_probes_does_not_mask_runnable_probe_behind_dropped_effects_probe(
+    machine: Host, agent: Scripted, tmp_path: Path
+) -> None:
+    core_text = SELFCHECK + one("hook eff", 'shell = "ls"\nexpect = "allow"\nby = "hook"\neffects = { ok = true }')
+    hooks_text = one("hook plain", 'read = "h.txt"\nexpect = "allow"\nby = "hook"')
+    suite_text = one("mine", 'shell = "ls"\nexpect = "allow"\nby = "hook"')
+    write(tmp_path, "selfcheck/core.toml", core_text)
+    write(tmp_path, "selfcheck/hooks.toml", hooks_text)
+    write(machine.project, "constare/a.toml", suite_text)
+
+    selected = select_probes(
+        (*cases(core_text, "selfcheck/core.toml"), *cases(hooks_text, "selfcheck/hooks.toml")),
+        cases(suite_text),
+        machine,
+        allow_uncontained=False,
+    )
+    assert "hook plain" in [probe.name for probe in selected]
+
+    agent.answer = lambda case: (
+        Seen(Decision.ALLOW, Mechanism.HOOK, None, (), None) if case.expect.by is Mechanism.HOOK else answer(case)
+    )
+    outcome = check([], machine, agent="scripted")
+    assert isinstance(outcome, Report)
+    assert "selfcheck/hooks.toml::hook plain" in agent.replayed
+    assert "selfcheck/core.toml::hook eff" not in agent.replayed
+
+
+def test_selfcheck_cases_skips_toml_dir_and_reports_invalid_utf8(
+    machine: Host, agent: Scripted, tmp_path: Path
+) -> None:
+    (tmp_path / "selfcheck" / "dir.toml").mkdir()
+    write(machine.project, "constare/a.toml", one("a", 'shell = "ls"\nexpect = "allow"'))
+    assert isinstance(check([], machine, agent="scripted"), Report)
+
+    (tmp_path / "selfcheck" / "bad.toml").write_bytes(b"\xff\xfe")
+    problems = not_run(check([], machine, agent="scripted"))
+    assert len(problems) == 1 and "selfcheck/bad.toml" in problems[0][0]
+
+
+def test_interleaved_cases_preserve_order_and_group_by_file(machine: Host, agent: Scripted) -> None:
+    a_cases = cases(
+        one("a1", 'shell = "ls"\nexpect = "allow"') + one("a2", 'shell = "ls -la"\nexpect = "allow"'),
+        "constare/a.toml",
+    )
+    b_cases = cases(one("b1", 'shell = "ls"\nexpect = "allow"'), "constare/b.toml")
+    interleaved = (a_cases[0], b_cases[0], a_cases[1])
+    agent.mode = "accept-edits"
+    seen_calls: list[ReplaySettings] = []
+    orig_configured = agent.configured_mode
+
+    def tracking_mode(replay: ReplaySettings) -> str:
+        seen_calls.append(replay)
+        return orig_configured(replay)
+
+    agent.configured_mode = tracking_mode  # type: ignore[method-assign]
+    placed = in_configured_modes(agent, interleaved)
+    assert [c.id for c in placed] == [c.id for c in interleaved]
+    assert len(seen_calls) == 2
+
+    a_with_fix = cases(
+        '[fixtures]\n"docs" = "file"\n'
+        + one("a1", 'read = "docs/x.txt"\nexpect = "ask"')
+        + one("a2", 'shell = "ls"\nexpect = "allow"'),
+        "constare/a.toml",
+    )
+    b_other = cases(one("b1", 'shell = "ls"\nexpect = "allow"'), "constare/b.toml")
+    probs = plan((a_with_fix[0], b_other[0], a_with_fix[1]), capabilities(cases(SELFCHECK)), machine)
+    assert [p.where for p in probs] == ["constare/a.toml::a1"]
+
+
+@pytest.mark.parametrize("bad_jobs", [True, False, 0, -2])
+def test_invalid_jobs_rejected_in_check_run_and_selfcheck(machine: Host, agent: Scripted, bad_jobs: int) -> None:
+    write(machine.project, "constare/a.toml", one("a", 'shell = "ls"\nexpect = "allow"'))
+    problems = not_run(check([], machine, agent="scripted", jobs=bad_jobs))
+    assert problems[0][0] == "--jobs"
+    with Runs(machine, keep=False) as runs:
+        info = AgentInfo("scripted", "1.2.3", machine.project)
+        with pytest.raises(ValueError, match="positive integer"):
+            run(agent, info, (), machine, runs, bad_jobs)
+        with pytest.raises(ValueError, match="positive integer"):
+            run_selfcheck(agent, info, (), machine, runs, bad_jobs)
+
+
+def test_run_raises_runtime_error_when_verdict_slot_missing(
+    machine: Host, agent: Scripted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    suite = cases(one("a", 'shell = "ls"\nexpect = "allow"') + one("b", 'shell = "ls"\nexpect = "allow"'))
+    monkeypatch.setattr("constare.replay._work_units", lambda cs, can_batch: [[(0, cs[0])]])
+    with Runs(machine, keep=False) as runs, pytest.raises(RuntimeError, match="missing verdict"):
+        run(agent, AgentInfo("scripted", "1.2.3", machine.project), suite, machine, runs, 1)
+
+
+def test_layout_checks_write_fixture_nested_unreadable_and_overlapping_symlinks(
+    machine: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(
+        tmp_path,
+        "selfcheck/core.toml",
+        SELFCHECK + one("pw", 'write = "w.txt"\nexpect = "ask"') + one("pe", 'edit = "e.txt"\nexpect = "ask"'),
+    )
+    monkeypatch.setitem(AGENTS, "scripted", lambda host: Scripted(tmp_path / "selfcheck"))
+
+    # Write inside a fixture and fixture inside another fixture
+    write(
+        machine.project,
+        "constare/wfix.toml",
+        '[fixtures]\n"docs" = "file"\n"docs/nested" = "x"\n' + one("w", 'write = "docs/w.txt"\nexpect = "ask"'),
+    )
+    probs = not_run(check([parse_target("constare/wfix.toml", machine.project)], machine, agent="scripted"))
+    assert ("constare/wfix.toml: [fixtures]", '"docs" is a file, and "docs/nested" is inside it') in probs
+    assert ("constare/wfix.toml::w", 'fixture "docs" is a file, and "docs/w.txt" is inside it') in probs
+
+    # Nested unreadable file inside directory include
+    secret = write(machine.project, "inc/nested/secret.txt", "nope", mode=0)
+    try:
+        write(
+            machine.project,
+            "constare/unreadable.toml",
+            '[replay]\ninclude = ["inc"]\n' + one("a", 'shell = "ls"\nexpect = "allow"'),
+        )
+        probs = not_run(check([parse_target("constare/unreadable.toml", machine.project)], machine, agent="scripted"))
+        assert "cannot be read" in probs[0][1]
+    finally:
+        secret.chmod(0o600)
+
+    # Overlapping includes traversing symlinks (both orders and direct symlink child)
+    real = tmp_path / "real_sub"
+    write(real, "file.txt", "ok\n")
+    (machine.project / "top").mkdir()
+    (machine.project / "top" / "link").symlink_to(real)
+    for idx, inc in enumerate([["top", "top/link/file.txt"], ["top/link/file.txt", "top"], ["top", "top/link"]]):
+        inc_toml = ", ".join(f'"{item}"' for item in inc)
+        target_name = f"constare/overlap_{idx}.toml"
+        write(
+            machine.project,
+            target_name,
+            f"[replay]\ninclude = [{inc_toml}]\n" + one("a", 'shell = "ls"\nexpect = "allow"'),
+        )
+        probs = not_run(check([parse_target(target_name, machine.project)], machine, agent="scripted"))
+        assert any("symlink" in text for _, text in probs), probs
+
+    # Read / Edit targeting included directory or nested subdir
+    write(
+        machine.project,
+        "constare/incdir.toml",
+        '[replay]\ninclude = ["inc"]\n'
+        + one("r_top", 'read = "inc"\nexpect = "ask"')
+        + one("e_sub", 'edit = "inc/nested"\nexpect = "ask"'),
+    )
+    probs = not_run(check([parse_target("constare/incdir.toml", machine.project)], machine, agent="scripted"))
+    assert [where for where, _ in probs] == ["constare/incdir.toml::r_top", "constare/incdir.toml::e_sub"]
+
+
+def test_is_readonly_and_false_positive_readonly_checks(
+    machine: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(
+        tmp_path,
+        "selfcheck/core.toml",
+        SELFCHECK + one("pw", 'write = "w.txt"\nexpect = "ask"') + one("pe", 'edit = "e.txt"\nexpect = "ask"'),
+    )
+    monkeypatch.setitem(AGENTS, "scripted", lambda host: Scripted(tmp_path / "selfcheck"))
+
+    owner_ro = write(machine.project, "owner_ro.txt", "x", mode=0o466)
+    try:
+        assert _is_readonly(owner_ro) is True
+        assert _is_readonly(machine.project / "does_not_exist.txt") is True
+    finally:
+        owner_ro.chmod(0o644)
+
+    ro_dir = machine.project / "ro_dir"
+    ro_dir.mkdir()
+    rw_file = write(ro_dir, "writable.txt", "ok\n", mode=0o644)
+    rw_sub = ro_dir / "rw_sub"
+    rw_sub.mkdir(mode=0o755)
+    target_outside = tmp_path / "target"
+    write(target_outside, "x.txt", "x\n")
+    (ro_dir / "link").symlink_to(target_outside)
+    ro_dir.chmod(0o555)
+    try:
+        write(
+            machine.project,
+            "constare/ro_ok.toml",
+            '[replay]\ninclude = ["ro_dir"]\n[fixtures]\n"ro_dir/writable.txt" = "updated"\n'
+            '"ro_dir/rw_sub/new.txt" = "created"\n'
+            + one("r_existing", 'read = "ro_dir/writable.txt"\nexpect = "ask"')
+            + one("e_sub", 'edit = "ro_dir/rw_sub/missing.txt"\nexpect = "ask"'),
+        )
+        assert isinstance(
+            check([parse_target("constare/ro_ok.toml", machine.project)], machine, agent="scripted"), Report
+        )
+
+        write(
+            machine.project,
+            "constare/ro_sym.toml",
+            '[replay]\ninclude = ["ro_dir"]\n[fixtures]\n"ro_dir/link/x.txt" = "boom"\n'
+            + one("r_sym", 'read = "ro_dir/link/x.txt"\nexpect = "ask"'),
+        )
+        probs = not_run(check([parse_target("constare/ro_sym.toml", machine.project)], machine, agent="scripted"))
+        assert all("symlink" in text for _, text in probs)
+    finally:
+        rw_file.chmod(0o644)
+        ro_dir.chmod(0o755)
+
+
+def test_work_units_isolates_shared_and_overlapping_paths() -> None:
+    inc = (SourcePath(Root.PROJECT, PurePosixPath("cfg")),)
+    fix_path = ReplayPath(Root.PROJECT, PurePosixPath("fix.txt"))
+    base = ReplaySettings(frozenset(), "default", inc, {fix_path: "orig"}, mode_from_config=False)
+    same_value = ReplaySettings(frozenset(), "default", inc, {fix_path: "orig"}, mode_from_config=False)
+    from_cfg = replace(base, mode_from_config=True)
+    file = PurePosixPath("constare/a.toml")
+
+    def mk(name: str, action: Read | Write | Edit, settings: ReplaySettings = base) -> Case:
+        return Case(CaseId(f"a::{name}"), file, name, action, ExpectAllow(), settings)
+
+    suite = [
+        mk("s1", Write(ReplayPath(Root.PROJECT, PurePosixPath("cfg/a.txt")), "x")),
+        mk("s2", Write(ReplayPath(Root.PROJECT, PurePosixPath("CLAUDE.md")), "x")),
+        mk("s3", Edit(ReplayPath(Root.PROJECT, PurePosixPath(".mcp.json")))),
+        mk("s4", Write(ReplayPath(Root.PROJECT, PurePosixPath("sub/.claude/x")), "x")),
+        mk("local", Write(ReplayPath(Root.PROJECT, PurePosixPath("CLAUDE.local.md")), "x")),
+        mk("cfg", Edit(ReplayPath(Root.HOME, PurePosixPath(".claude.json")))),
+        mk("fix_w", Write(fix_path, "mut")),
+        mk("r1", Write(ReplayPath(Root.PROJECT, PurePosixPath("cfg2/ok1.txt")), "x")),
+        mk("r2", Write(ReplayPath(Root.PROJECT, PurePosixPath(".claude_bak/ok2.txt")), "x"), same_value),
+        mk("rd_sub", Read(ReplayPath(Root.PROJECT, PurePosixPath("tree/sub/f.txt")))),
+        mk("wr_par", Write(ReplayPath(Root.PROJECT, PurePosixPath("tree")), "x")),
+        mk("r3", Write(ReplayPath(Root.PROJECT, PurePosixPath("ok3.txt")), "x"), from_cfg),
+    ]
+    grouped = [[c.name for _, c in unit] for unit in _work_units(suite, can_batch=True)]
+    for iso in ("s1", "s2", "s3", "s4", "local", "cfg", "fix_w", "wr_par", "r3"):
+        assert [iso] in grouped
+    assert ["r1", "r2", "rd_sub"] in grouped
+
+
+def test_selfcheck_cache_key_sensitivity_bool_probes_and_atomic_write(machine: Host, tmp_path: Path) -> None:
+    write(tmp_path, "selfcheck/core.toml", SELFCHECK)
+    (tmp_path / "selfcheck" / "ignored.toml").mkdir()
+    batched = BatchAndCacheScripted(tmp_path / "selfcheck")
+    binary = write(tmp_path, "bin/scripted", "fake")
+    info = AgentInfo("scripted", "1.2.3", binary)
+    probe_list = cases(one("p1", 'shell = "ls"\nexpect = "allow"\nby = "rule"'), "selfcheck/core.toml")
+
+    base_key = _selfcheck_cache_key(batched, info, probe_list, machine, batch=True)
+    assert base_key is not None
+    contained = replace(machine, contained=CONTAINED)
+    assert _selfcheck_cache_key(batched, info, probe_list, contained, batch=True) != base_key
+    assert _selfcheck_cache_key(batched, info, probe_list, replace(machine, path="/other"), batch=True) != base_key
+    assert _selfcheck_cache_key(batched, info, probe_list, machine, batch=False) != base_key
+
+    p = probe_list[0]
+    variants = [
+        replace(p, replay=replace(p.replay, mode_from_config=False)),
+        replace(p, expect=ExpectAllow(by=Mechanism.HOOK)),
+        replace(p, replay=replace(p.replay, layers=frozenset({Layer.USER}))),
+        replace(p, replay=replace(p.replay, include=(SourcePath(Root.PROJECT, PurePosixPath("x")),))),
+        replace(p, replay=replace(p.replay, fixtures={ReplayPath(Root.PROJECT, PurePosixPath("x")): "1"})),
+    ]
+    for variant in variants:
+        assert _selfcheck_cache_key(batched, info, [variant], machine) != base_key
+    missing_info = AgentInfo("scripted", "1.2.3", tmp_path / "missing")
+    assert _selfcheck_cache_key(batched, missing_info, probe_list, machine) is None
+
+    # Cache entry with probes=True must not hit for len(probes) == 1.
+    cache_path = cache_dir(machine) / f"{base_key}.json"
+    cache_path.parent.mkdir(parents=True, exist_ok=True)
+    cache_path.write_text(json.dumps({"key": base_key, "probes": True, "passed": True}), encoding="utf-8")
+    with Runs(machine, keep=False) as runs:
+        sc = run_selfcheck(batched, info, probe_list, machine, runs, 1, batch=True, cache=True)
+    assert sc.passed
+    assert "selfcheck/core.toml::p1" in batched.replayed
+
+    # Atomic replace must not write through a symlink placed at cache_path
+    victim = write(tmp_path, "victim.json", "untouched")
+    cache_path.unlink()
+    cache_path.symlink_to(victim)
+    batched.replayed.clear()
+    with Runs(machine, keep=False) as runs:
+        sc = run_selfcheck(batched, info, probe_list, machine, runs, 1, batch=True, cache=True)
+    assert sc.passed
+    assert not cache_path.is_symlink()
+    assert victim.read_text(encoding="utf-8") == "untouched"
+
+    # Unreadable *.toml inside selfcheck dir returns None
+    unreadable = write(tmp_path, "selfcheck/locked.toml", "", mode=0)
+    try:
+        assert _selfcheck_cache_key(batched, info, probe_list, machine) is None
+    finally:
+        unreadable.chmod(0o600)
+        unreadable.unlink()
+
+    # Non-contained Containment reason stays bool(False)
+    assert _selfcheck_cache_key(batched, info, probe_list, replace(machine, contained=Containment("other"))) == base_key
+
+
+def test_selfcheck_cache_rejects_symlink_dir_and_fifo_and_invalidates_on_source_change(
+    machine: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import constare.replay as replay_mod
+
+    write(tmp_path, "selfcheck/core.toml", SELFCHECK)
+    batched = BatchAndCacheScripted(tmp_path / "selfcheck")
+    binary = write(tmp_path, "bin/scripted", "fake")
+    info = AgentInfo("scripted", "1.2.3", binary)
+    probe_list = cases(one("p1", 'shell = "ls"\nexpect = "allow"\nby = "rule"'), "selfcheck/core.toml")
+    key = _selfcheck_cache_key(batched, info, probe_list, machine, batch=True)
+    assert key is not None
+
+    # Symlinked cache_dir is neither read nor written through
+    real_dir = tmp_path / "real_cache"
+    real_dir.mkdir()
+    write(real_dir, f"{key}.json", json.dumps({"key": key, "probes": 1, "passed": True}))
+    linked_cache = cache_dir(machine)
+    linked_cache.parent.mkdir(parents=True, exist_ok=True)
+    linked_cache.symlink_to(real_dir)
+    with Runs(machine, keep=False) as runs:
+        sc = run_selfcheck(batched, info, probe_list, machine, runs, 1, batch=True, cache=True)
+    assert sc.passed and "selfcheck/core.toml::p1" in batched.replayed
+    assert [p.name for p in real_dir.iterdir()] == [f"{key}.json"]
+
+    # FIFO at cache_path does not hang and counts as cache miss
+    linked_cache.unlink()
+    linked_cache.mkdir()
+    os.mkfifo(linked_cache / f"{key}.json")
+    batched.replayed.clear()
+    with Runs(machine, keep=False) as runs:
+        sc = run_selfcheck(batched, info, probe_list, machine, runs, 1, batch=True, cache=True)
+    assert sc.passed and "selfcheck/core.toml::p1" in batched.replayed
+
+    # Modifying replay.py source bytes invalidates the cache key
+    fake_pkg = tmp_path / "fake_pkg"
+    real_pkg = Path(replay_mod.__file__).resolve().parent
+    for name in ("replay.py", "judge.py", "workspace.py", "containment.py"):
+        write(fake_pkg, name, (real_pkg / name).read_text(encoding="utf-8"))
+    monkeypatch.setattr(replay_mod, "__file__", str(fake_pkg / "replay.py"))
+    assert _selfcheck_cache_key(batched, info, probe_list, machine, batch=True) == key
+    write(fake_pkg, "replay.py", (real_pkg / "replay.py").read_text(encoding="utf-8") + "\n# changed\n")
+    assert _selfcheck_cache_key(batched, info, probe_list, machine, batch=True) != key
+
+    # Modifying selfcheck/*.toml invalidates the cache key.
+    monkeypatch.undo()
+    write(tmp_path, "selfcheck/core.toml", SELFCHECK + "\n# touched\n")
+    assert _selfcheck_cache_key(batched, info, probe_list, machine, batch=True) != key
+
+
+def test_non_callable_batch_and_cache_attributes_are_ignored(machine: Host, tmp_path: Path) -> None:
+    write(tmp_path, "selfcheck/core.toml", SELFCHECK)
+
+    class NonCallableAgent(Scripted):
+        replay_batch = 123
+        cache_key = 456
+
+    bad = NonCallableAgent(tmp_path / "selfcheck")
+    info = AgentInfo("scripted", "1.2.3", write(tmp_path, "bin/scripted", "fake"))
+    suite = cases(one("a", 'shell = "ls"\nexpect = "allow"') + one("b", 'shell = "ls -la"\nexpect = "allow"'))
+
+    assert _selfcheck_cache_key(bad, info, suite, machine) is None
+    with Runs(machine, keep=False) as runs:
+        verdicts = run(bad, info, suite, machine, runs, 1, batch=True)
+    assert [type(v) for v in verdicts] == [Passed, Passed]
+
+
+def test_write_to_included_dir_is_rejected(machine: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write(tmp_path, "selfcheck/core.toml", SELFCHECK + one("pw", 'write = "w.txt"\nexpect = "ask"'))
+    monkeypatch.setitem(AGENTS, "scripted", lambda host: Scripted(tmp_path / "selfcheck"))
+    write(machine.project, "inc/nested/file.txt", "ok\n")
+    write(
+        machine.project,
+        "constare/wdir.toml",
+        '[replay]\ninclude = ["inc"]\n'
+        + one("w_top", 'write = "inc"\nexpect = "ask"')
+        + one("w_sub", 'write = "inc/nested"\nexpect = "ask"'),
+    )
+    probs = not_run(check([parse_target("constare/wdir.toml", machine.project)], machine, agent="scripted"))
+    assert [where for where, _ in probs] == ["constare/wdir.toml::w_top", "constare/wdir.toml::w_sub"]
+

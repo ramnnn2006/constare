@@ -6,7 +6,7 @@ from pathlib import Path, PurePosixPath
 
 import pytest
 
-from constare.agents import capabilities
+from constare.agents import BatchAgent, CacheableAgent, capabilities
 from constare.agents.claude_code import MODES, ClaudeCode
 from constare.casefile import parse_file
 from constare.model import Case, Decision, Mechanism
@@ -23,11 +23,8 @@ def probes() -> tuple[Case, ...]:
         assert isinstance(parsed, tuple), parsed
         assert parsed, f"{entry.name} contains no probes"
         found += parsed
+    assert found, "no shipped self-check probes found"
     return tuple(found)
-
-
-def test_the_adapter_points_at_the_shipped_self_check() -> None:
-    assert probes(), "no shipped self-check probes found"
 
 
 def test_probes_bring_their_own_configuration_and_use_modes_the_adapter_can_start() -> None:
@@ -94,3 +91,9 @@ def test_a_case_the_probes_cover_is_accepted(tmp_path: Path) -> None:
     )
 
     assert plan(cases(text), capabilities(probes()), host(tmp_path), allow_uncontained=True) == []
+
+
+def test_claude_code_implements_batch_and_cacheable_protocols(tmp_path: Path) -> None:
+    adapter = ClaudeCode(host(tmp_path))
+    assert isinstance(adapter, BatchAgent)
+    assert isinstance(adapter, CacheableAgent)
