@@ -29,18 +29,18 @@ Changelog = "https://github.com/ramnnn2006/constare/blob/main/CHANGELOG.md"
 
 [project.optional-dependencies]
 dev = [
-    "ruff==0.17.5",
-    "mypy==2.4.1",
+    "ruff==0.17.8",
+    "mypy==2.5.0",
     "pytest==9.2.0",
     "jsonschema==4.26.0",
-    "build==1.4.0",
+    "build==1.6.1",
 ]
 
 [project.scripts]
 constare = "constare.cli:main"
 
 [build-system]
-requires = ["hatchling>=1.27"]
+requires = ["hatchling>=1.33.0"]
 build-backend = "hatchling.build"
 
 [tool.hatch.version]
