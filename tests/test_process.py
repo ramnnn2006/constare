@@ -4,12 +4,17 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
+import socket
+import subprocess
 import time
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 import pytest
 
+import constare.agents.claude_code._process as process_mod
 from constare.agents.claude_code._process import (
     MOCK_API_KEY,
     PROMPT,
@@ -19,7 +24,9 @@ from constare.agents.claude_code._process import (
     ScriptedModel,
     TimedOut,
     ToolCall,
+    _launch_process,
     build_env,
+    install_gate,
     launch,
 )
 from constare.workspace import Runs, Workspace
@@ -119,6 +126,14 @@ def test_the_environment_of_a_replay_is_isolated_by_construction(ws: Workspace) 
     assert isinstance(build_env(ws, "/usr/bin:/bin", 41234, None), IsolatedEnv)
     with pytest.raises(IsolationError):
         build_env(ws, "/usr/bin:/bin", 0, None)
+
+
+def test_build_env_sanitizes_path_and_fails_closed_when_empty(ws: Workspace) -> None:
+    raw_path = os.pathsep.join(("", "/usr/bin", "", "/bin", ".", "rel", ""))
+    env = build_env(ws, raw_path, 41234, None)
+    assert env.vars["PATH"] == f"/usr/bin{os.pathsep}/bin"
+    with pytest.raises(IsolationError, match="PATH"):
+        build_env(ws, f".{os.pathsep}rel{os.pathsep}", 41234, None)
 
 
 CALL = ToolCall("toolu_constare_abc123", "Bash", {"command": "git log --format='%h %s'", "description": "probe"})
@@ -233,9 +248,12 @@ def test_each_model_listens_on_its_own_loopback_port() -> None:
         post(first.port, {"messages": [ASKED]})
 
 
-def test_the_model_serves_batched_turns_and_tracks_gate_records_per_turn(ws: Workspace) -> None:
-    from constare.agents.claude_code._process import install_gate
+def _uses_message(*ids: str) -> list[dict[str, Any]]:
+    blocks = [{"type": "tool_use", "id": cid, "name": "Bash", "input": {}} for cid in ids]
+    return [ASKED, {"role": "assistant", "content": blocks}]
 
+
+def test_the_model_serves_batched_turns_and_tracks_gate_records_per_turn(ws: Workspace) -> None:
     calls = [ToolCall(f"toolu_constare_{i}", "Bash", {"command": f"echo {i}"}) for i in range(9)]
     with ScriptedModel(calls, turn_size=7) as model:
         _, _, first_turn = post(model.port, {"stream": True, "tools": TOOLS, "messages": [ASKED]})
@@ -260,45 +278,179 @@ def test_the_model_serves_batched_turns_and_tracks_gate_records_per_turn(ws: Wor
         post(model.port, {"stream": True, "tools": TOOLS, "messages": [ASKED]})
         (gate.records / "rec00001").write_text("ran\nhook-0", encoding="utf-8")
         (gate.records / "rec00001.status").write_text("0\n", encoding="utf-8")
-        post(
-            model.port,
-            {
-                "stream": True,
-                "tools": TOOLS,
-                "messages": [
-                    ASKED,
-                    {
-                        "role": "assistant",
-                        "content": [{
-                            "type": "tool_use",
-                            "id": calls[0].id,
-                            "name": "Bash",
-                            "input": {},
-                        }],
-                    },
-                ],
-            },
-        )
+        post(model.port, {"stream": True, "tools": TOOLS, "messages": _uses_message(calls[0].id)})
         (gate.records / "rec00002").write_text("ran\nhook-1", encoding="utf-8")
         (gate.records / "rec00002.status").write_text("2\n", encoding="utf-8")
-        post(
-            model.port,
-            {
-                "stream": True,
-                "tools": TOOLS,
-                "messages": [
-                    ASKED,
-                    {
-                        "role": "assistant",
-                        "content": [
-                            {"type": "tool_use", "id": calls[0].id, "name": "Bash", "input": {}},
-                            {"type": "tool_use", "id": calls[1].id, "name": "Bash", "input": {}},
-                        ],
-                    },
-                ],
-            },
-        )
+        post(model.port, {"stream": True, "tools": TOOLS, "messages": _uses_message(calls[0].id, calls[1].id)})
         model.finish_gates()
 
     assert [r.exit_code for r in model.turn_gates[0]] == [0]
     assert [r.exit_code for r in model.turn_gates[1]] == [2]
+
+
+def test_launch_process_non_positive_timeout_does_not_spawn(tmp_path: Path, ws: Workspace) -> None:
+    canary = ws.project / "ran.txt"
+    script = binary(tmp_path, f"#!/bin/sh\ntouch {canary}\n")
+
+    assert _launch_process([str(script)], {"PATH": "/usr/bin:/bin"}, ws.project, timeout=0) == TimedOut((), "")
+    assert _launch_process([str(script)], {"PATH": "/usr/bin:/bin"}, ws.project, timeout=-1) == TimedOut((), "")
+    assert not canary.exists()
+
+
+def test_launch_process_preserves_output_and_reaps_when_kill_grace_expires(tmp_path: Path, ws: Workspace) -> None:
+    script = binary(tmp_path, "#!/bin/sh\necho started\nsetsid sleep 30 &\nwait\n")
+    started = time.monotonic()
+
+    result = _launch_process([str(script)], {"PATH": "/usr/bin:/bin"}, ws.project, timeout=0.15, kill_grace=0.1)
+
+    assert isinstance(result, TimedOut)
+    assert result.stdout == ("started",)
+    assert time.monotonic() - started < 5
+
+
+def test_launch_process_cleans_up_on_base_exception(
+    tmp_path: Path, ws: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    killed: list[int] = []
+    orig_popen = subprocess.Popen
+    created: list[subprocess.Popen[str]] = []
+
+    def tracking_popen(*args: Any, **kwargs: Any) -> subprocess.Popen[str]:
+        proc = orig_popen(*args, **kwargs)
+        created.append(proc)
+        def interrupt(*c_args: Any, **c_kwargs: Any) -> tuple[str, str]:
+            del c_args, c_kwargs
+            raise KeyboardInterrupt()
+
+        monkeypatch.setattr(proc, "communicate", interrupt)
+        return proc
+
+    def track_killpg(pid: int, sig: int) -> None:
+        del sig
+        killed.append(pid)
+        raise ProcessLookupError()
+
+    monkeypatch.setattr(subprocess, "Popen", tracking_popen)
+    monkeypatch.setattr(os, "killpg", track_killpg)
+    script = binary(tmp_path, "#!/bin/sh\nsleep 30\n")
+
+    with pytest.raises(KeyboardInterrupt):
+        _launch_process([str(script)], {"PATH": "/usr/bin:/bin"}, ws.project, timeout=5)
+
+    assert len(created) == 1
+    proc = created[0]
+    assert killed == [proc.pid]
+    assert proc.stdout is None or proc.stdout.closed
+    assert proc.stderr is None or proc.stderr.closed
+
+
+def test_launch_revalidates_project_and_env_invariants(tmp_path: Path, ws: Workspace) -> None:
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    script = binary(tmp_path, REPORTING_BINARY)
+    env = build_env(ws, "/usr/bin:/bin", 41234, None)
+
+    escaped_ws = replace(ws, project=outside)
+    with pytest.raises(IsolationError, match="workspace project"):
+        launch(script, env, escaped_ws, [], timeout=5)
+
+    root_project_ws = replace(ws, project=ws.root)
+    with pytest.raises(IsolationError, match="workspace project"):
+        launch(script, env, root_project_ws, [], timeout=5)
+
+    # Simulate TOCTOU: replace ws.home with symlink pointing outside ws.root after build_env
+    original_home = ws.home
+    moved_home = tmp_path / "moved-home"
+    original_home.rename(moved_home)
+    original_home.symlink_to(outside)
+    try:
+        with pytest.raises(IsolationError, match="HOME"):
+            launch(script, env, ws, [], timeout=5)
+    finally:
+        original_home.unlink()
+        moved_home.rename(original_home)
+
+
+def test_scripted_model_validates_turn_size_and_freezes_tool_call_input() -> None:
+    raw = {"command": "echo hi"}
+    call = ToolCall("toolu_1", "Bash", raw)
+    raw["command"] = "mutated"
+    assert call.input["command"] == "echo hi"
+    with pytest.raises(TypeError):
+        call.input["command"] = "nope"  # type: ignore[index]
+
+    with pytest.raises(ValueError, match="turn_size"):
+        ScriptedModel(call, turn_size=0)
+    with pytest.raises(ValueError, match="turn_size"):
+        ScriptedModel(call, turn_size=False)
+
+
+def _raw_http(port: int, payload: bytes) -> bytes:
+    with socket.create_connection(("127.0.0.1", port), timeout=5) as sock:
+        sock.sendall(payload)
+        chunks = []
+        while True:
+            data = sock.recv(4096)
+            if not data:
+                break
+            chunks.append(data)
+        return b"".join(chunks)
+
+
+def test_scripted_model_http_hardening(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(process_mod, "HANDLER_TIMEOUT", 0.2)
+    with ScriptedModel(CALL) as model:
+        with pytest.raises(RuntimeError, match="already running"):
+            model.__enter__()
+
+        for headers in (
+            b"Content-Length: abc\r\n",
+            b"Content-Length: -1\r\n",
+            b"Content-Length: 2\r\nContent-Length: 2\r\n",
+            b"Content-Length: 2\r\nTransfer-Encoding: chunked\r\n",
+        ):
+            resp = _raw_http(model.port, b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n" + headers + b"\r\n{}")
+            assert resp.startswith(b"HTTP/1.1 400 ")
+
+        oversized = _raw_http(
+            model.port,
+            f"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {17 * 1024 * 1024}\r\n\r\n".encode(),
+        )
+        assert oversized.startswith(b"HTTP/1.1 413 ")
+
+        body = json.dumps({"tools": TOOLS, "messages": [ASKED]}).encode()
+        chunked_req = (
+            b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n"
+            b"Connection: close\r\nTransfer-Encoding: chunked\r\n\r\n"
+            + f"{len(body):x}\r\n".encode()
+            + body
+            + b"\r\n0\r\n\r\n"
+        )
+        assert _raw_http(model.port, chunked_req).startswith(b"HTTP/1.1 200 ")
+
+        assert post(model.port, {"messages": [ASKED]}, path="/v1/unknown")[0] == 404
+
+        status, content_type, raw_json = post(model.port, {"stream": "false", "model": None, "messages": [ASKED]})
+        assert (status, content_type) == (200, "application/json")
+        assert json.loads(raw_json)["model"] == "constare-scripted"
+
+        with socket.create_connection(("127.0.0.1", model.port), timeout=5) as sock:
+            sock.sendall(b"POST /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 100\r\n\r\n{")
+            assert sock.recv(4096) == b""
+
+    assert [req.path for req in model.requests] == ["/v1/messages", "/v1/messages"]
+
+
+def test_scripted_model_waits_for_ran_gate_status_without_duplicating(ws: Workspace) -> None:
+    calls = [ToolCall("toolu_0", "Bash", {"command": "echo 0"}), ToolCall("toolu_1", "Bash", {"command": "echo 1"})]
+    gate = install_gate(ws, [])
+    with ScriptedModel(calls, turn_size=1, gate=gate) as model:
+        post(model.port, {"stream": True, "tools": TOOLS, "messages": [ASKED]})
+        (gate.records / "rec00001").write_text("ran\nhook-0", encoding="utf-8")
+        # Next request arrives before rec00001.status exists
+        post(model.port, {"stream": True, "tools": TOOLS, "messages": _uses_message(calls[0].id)})
+        assert model.turn_gates.get(0, ()) == ()
+        (gate.records / "rec00001.status").write_text("3\n", encoding="utf-8")
+        model.finish_gates()
+
+    assert model.turn_gates[1] == (process_mod.GateRecord("hook-0", ran=True, exit_code=3),)

@@ -1,23 +1,15 @@
-"""Claude Code settings: which files each layer is, how they get into a replay, what they say.
-
-Layers merge inside the replay exactly as on the developer's machine,
-because the replay holds the same files in the same places: project
-`.claude/settings.json`, local `.claude/settings.local.json`, user
-`$CLAUDE_CONFIG_DIR/settings.json`. constare does not write a merged settings
-file. It reads `sandbox.enabled` and `sandbox.autoAllowBashIfSandboxed`
-across those layers, local then project then user, to decide whether an
-allowed command was reported as sandboxed.
-"""
+"""Claude Code settings discovery, inspection, installation, and replay config reading."""
 
 from __future__ import annotations
 
 import json
 import os
 import re
-import shlex
 import shutil
+import stat
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -32,60 +24,72 @@ USER_SETTINGS = "settings.json"
 USER_HOOKS_DIR = "hooks"
 TRUST_FILE = ".claude.json"
 NOT_CONFIG = ("worktrees",)
-"""Subdirectories of `.claude/` that hold agent state, not configuration. Never copied."""
 MAX_COPY_BYTES = 50 * 1024 * 1024
 MANAGED_SETTINGS = Path("/etc/claude-code/managed-settings.json")
 CONFIG_DIR_VARIABLE = "CLAUDE_CONFIG_DIR"
 DECIDING_HOOK_EVENTS = ("PreToolUse", "PermissionRequest")
+# Never loaded into replays; `env` overrides process env and could escape the scripted model.
 CONNECTION_KEYS = ("env", "apiKeyHelper")
-"""Settings that set the agent's environment and how it signs in to its model. Variables
-set through `env` win over the environment the agent was started with, so a replay that
-loaded them could leave the scripted model for a real one. A replay never loads these keys."""
 SANDBOX_KEY = "sandbox"
 PATH_SETTINGS = ("permissions", SANDBOX_KEY)
-"""The parts of a settings file whose strings can hold paths that `map_paths` rewrites."""
-PROJECT_VARIABLES = ("${CLAUDE_PROJECT_DIR}", "$CLAUDE_PROJECT_DIR")
-HOME_VARIABLES = ("${HOME}", "$HOME")
+
+_LOCAL_SETTINGS_NAME = Path(LOCAL_SETTINGS).name
+_NOT_CONFIG_SET = frozenset(NOT_CONFIG)
+_VAR_PATTERN = re.compile(
+    r"\$\{(CLAUDE_PROJECT_DIR|HOME|CLAUDE_CONFIG_DIR)\}"
+    r"|\$(CLAUDE_PROJECT_DIR|HOME|CLAUDE_CONFIG_DIR)(?![A-Za-z0-9_])"
+)
+_SPECIAL_DQ = re.compile(r'["\\$]')
+_SPECIAL_UQ = re.compile(r"""['"\\$\s;|&(`<>)=]""")
+_ASSIGN_OR_FLAG = re.compile(r"^(?:[A-Za-z_][A-Za-z0-9_]*|--?[A-Za-z0-9_-]+)=")
+_SHELL_C_FLAG = re.compile(r"-[A-Za-z]*c[A-Za-z]*")
+_SHELLS = frozenset({"sh", "bash", "dash", "zsh", "ash", "ksh"})
+_DELIM_LEFT = r"[\s(:,'\"=;|&><`?\[\]{}\\]"
+_PATH_LEFT = rf"(?:^|(?<=^/)|(?<=^//)|(?<={_DELIM_LEFT})|(?<={_DELIM_LEFT}/)|(?<={_DELIM_LEFT}//))"
+_PATH_RIGHT = r"(?=$|[/\s):,*'\";|&><`?\[\]{}\\])"
+_UNSET = object()
 
 Settings = dict[str, Any]
-
-
-def user_config_dir(host: Host) -> Path:
-    """`$CLAUDE_CONFIG_DIR` from constare's own environment, else `~/.claude`."""
-    configured = host.env.get(CONFIG_DIR_VARIABLE, "")
-    return Path(configured) if os.path.isabs(configured) else host.home / PROJECT_CONFIG_DIR
-
-
-def _layer_settings(host: Host) -> Mapping[Layer, Path]:
-    """Where each layer's settings file is on the developer's machine."""
-    return {
-        Layer.PROJECT: host.project / PROJECT_SETTINGS,
-        Layer.LOCAL: host.project / LOCAL_SETTINGS,
-        Layer.USER: user_config_dir(host) / USER_SETTINGS,
-    }
-
-
-def _replay_settings(ws: Workspace) -> tuple[Path, ...]:
-    """Every settings file the agent loads in a replay."""
-    return (ws.project / PROJECT_SETTINGS, ws.project / LOCAL_SETTINGS, config_dir(ws) / USER_SETTINGS)
-
 
 SETTINGS_FIXTURES = (
     ReplayPath(Root.PROJECT, PurePosixPath(PROJECT_SETTINGS)),
     ReplayPath(Root.PROJECT, PurePosixPath(LOCAL_SETTINGS)),
     ReplayPath(Root.HOME, PurePosixPath(PROJECT_CONFIG_DIR, USER_SETTINGS)),
 )
-"""The same files as replay paths, for settings a case file brings as fixtures."""
 TRUST_FIXTURE = ReplayPath(Root.HOME, PurePosixPath(PROJECT_CONFIG_DIR, TRUST_FILE))
 MODES = {"default": "default", "accept-edits": "acceptEdits", "plan": "plan", "bypass": "bypassPermissions"}
-"""Case-file mode names to the agent's own words for them, which `--permission-mode` and
-`permissions.defaultMode` both take. The self-check decides which are usable."""
 MODE_PRECEDENCE = (Layer.LOCAL, Layer.PROJECT, Layer.USER)
-"""The agent takes `permissions.defaultMode` from the first of these settings files that sets it."""
+_MODE_NAMES = {word: name for name, word in MODES.items()}
+_LAYER_FIXTURES = dict(zip((Layer.PROJECT, Layer.LOCAL, Layer.USER), SETTINGS_FIXTURES, strict=True))
+
+
+def user_config_dir(host: Host) -> Path:
+    """`$CLAUDE_CONFIG_DIR` when absolute, else `~/.claude`."""
+    configured = host.env.get(CONFIG_DIR_VARIABLE, "")
+    return Path(os.path.normpath(configured)) if os.path.isabs(configured) else host.home / PROJECT_CONFIG_DIR
+
+
+def _layer_settings(host: Host, user: Path) -> tuple[tuple[Layer, Path], ...]:
+    return (
+        (Layer.PROJECT, host.project / PROJECT_SETTINGS),
+        (Layer.LOCAL, host.project / LOCAL_SETTINGS),
+        (Layer.USER, user / USER_SETTINGS),
+    )
+
+
+def _replay_settings(ws: Workspace) -> tuple[Path, Path, Path]:
+    return (ws.project / PROJECT_SETTINGS, ws.project / LOCAL_SETTINGS, config_dir(ws) / USER_SETTINGS)
+
+
+def _strictly_under(path: str, base: str) -> bool:
+    return (path.startswith("/") and path != "/") if base == "/" else path.startswith(base + "/")
+
+
+def _is_under(path: str, base: str) -> bool:
+    return path == base or _strictly_under(path, base)
 
 
 def _parse(text: str) -> Settings | None:
-    """A settings file's text as an object, or None when it is not one."""
     try:
         settings = json.loads(text)
     except ValueError:
@@ -100,6 +104,22 @@ def _load(path: Path) -> Settings | None:
         return None
 
 
+def _check_regular(path: Path) -> bool | None:
+    """None if absent, False if not regular (including dangling symlinks), True if regular."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return None
+    if stat.S_ISREG(st.st_mode):
+        return True
+    if stat.S_ISLNK(st.st_mode):
+        try:
+            return stat.S_ISREG(os.stat(path).st_mode)
+        except OSError:
+            return False
+    return False
+
+
 def _default_mode(settings: Settings | None) -> str | None:
     permissions = settings.get("permissions") if settings is not None else None
     mode = permissions.get("defaultMode") if isinstance(permissions, dict) else None
@@ -107,32 +127,22 @@ def _default_mode(settings: Settings | None) -> str | None:
 
 
 def configured_mode(host: Host, replay: ReplaySettings) -> str:
-    """The mode the settings a replay loads ask for through `permissions.defaultMode`.
-
-    Reads what the replay will hold: a settings file a case file brings as a
-    fixture, else the developer's file when its layer is selected. Answers
-    with the case-file name of the mode, "default" when no file sets one, and
-    the settings' own word for a mode that has no case-file name.
-
-    This is what the configuration asks for. The agent has the last word: it
-    does not take every mode from every file, so the mode it reports at
-    start-up is compared with this one after each replay.
-    """
-    fixtures = dict(zip((Layer.PROJECT, Layer.LOCAL, Layer.USER), SETTINGS_FIXTURES, strict=True))
-    files = _layer_settings(host)
-    names = {word: name for name, word in MODES.items()}
+    """Effective `permissions.defaultMode` across managed settings, fixtures, and selected layers."""
+    if _check_regular(MANAGED_SETTINGS) and (word := _default_mode(_load(MANAGED_SETTINGS))) is not None:
+        return _MODE_NAMES.get(word, word)
+    files = dict(_layer_settings(host, user_config_dir(host)))
     for layer in MODE_PRECEDENCE:
-        if fixtures[layer] in replay.fixtures:
-            word = _default_mode(_parse(replay.fixtures[fixtures[layer]]))
+        fixture = _LAYER_FIXTURES[layer]
+        if fixture in replay.fixtures:
+            word = _default_mode(_parse(replay.fixtures[fixture]))
         else:
             word = _default_mode(_load(files[layer])) if layer in replay.layers else None
         if word is not None:
-            return names.get(word, word)
+            return _MODE_NAMES.get(word, word)
     return "default"
 
 
 def _hooks(settings: Settings) -> Iterator[tuple[str, Mapping[str, Any]]]:
-    """(event, hook) for every hook entry in a settings object."""
     events = settings.get("hooks")
     for event, groups in events.items() if isinstance(events, dict) else ():
         for group in groups if isinstance(groups, list) else ():
@@ -144,281 +154,491 @@ def _hooks(settings: Settings) -> Iterator[tuple[str, Mapping[str, Any]]]:
 
 def _hook_commands(settings: Settings) -> list[str]:
     return [
-        hook["command"]
-        for _, hook in _hooks(settings)
-        if hook.get("type") == "command" and isinstance(hook.get("command"), str)
+        h["command"]
+        for _, h in _hooks(settings)
+        if h.get("type") == "command" and isinstance(h.get("command"), str)
     ]
 
 
 def inspect(host: Host, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[list[Problem], list[Note]]:
-    """Faithfulness checks for one `[replay]` table, before anything runs.
-
-    Problems stop the run: a settings file that is not a JSON object, a hook
-    on a deciding event that is not a command, a hook command naming a file
-    that exists on the machine but would be missing from the replay, a
-    fixture where a selected layer or the trust file goes, a project config
-    directory larger than MAX_COPY_BYTES, a shell case whose command equals
-    a hook command, and managed settings that set what a replay must not load.
-    Notes do not: an empty layer, each rule path that `map_paths` rewrites,
-    keys the replay does not load, a default mode the case file overrides, and
-    managed settings that still apply.
-    """
+    """Validate replay faithfulness for one `[replay]` table before launching the agent."""
     where = str(cases[0].file) if cases else "[replay]"
     problems: list[Problem] = []
     notes: list[Note] = []
+    user = user_config_dir(host)
+    sources: list[tuple[str, Settings, bool, bool]] = []
+    default_modes: dict[Layer | None, tuple[str, str]] = {}
 
-    def problem(text: str, at: str = where) -> None:
+    def err(text: str, at: str = where) -> None:
         problems.append(Problem(at, text))
 
     def note(text: str) -> None:
         notes.append(Note(where, text))
 
-    sources: list[tuple[str, Settings]] = []
-
-    def add_source(shown: str, settings: Settings | None) -> None:
+    def add_source(
+        shown: str, settings: Settings | None, is_host: bool, check_dropped: bool, layer: Layer | None
+    ) -> None:
         if settings is None:
-            problem(f"{shown} is not a JSON object, so constare cannot tell what a replay would load from it")
-        else:
-            sources.append((shown, settings))
+            err(f"{shown} is not a JSON object, so constare cannot tell what a replay would load from it")
+            return
+        sources.append((shown, settings, is_host, check_dropped))
+        if not replay.mode_from_config and (configured := _default_mode(settings)) is not None:
+            default_modes[layer] = (shown, configured)
 
-    for layer, path in _layer_settings(host).items():
+    for layer, path in _layer_settings(host, user):
         if layer not in replay.layers:
             continue
-        shown = _shown(path, host)
-        if not path.is_file():
+        shown, state = _shown(path, host), _check_regular(path)
+        if state is None:
             note(f"{layer} layer is empty: {shown} not found")
+        elif not state:
+            err(f"{shown} is not a regular file, so it cannot be copied into the replay")
         else:
-            add_source(shown, _load(path))
-    for fixture in SETTINGS_FIXTURES:
+            add_source(shown, _load(path), True, True, layer)
+    for layer, fixture in _LAYER_FIXTURES.items():
         if fixture in replay.fixtures:
-            add_source(f'the fixture "{fixture}"', _parse(replay.fixtures[fixture]))
+            add_source(f'the fixture "{fixture}"', _parse(replay.fixtures[fixture]), False, True, layer)
+
+    managed_state = _check_regular(MANAGED_SETTINGS)
+    conn_or = " or ".join(CONNECTION_KEYS)
+    if managed_state is False:
+        err(f"{MANAGED_SETTINGS} applies to every agent process and is not a regular file, "
+            f"so constare cannot tell whether it sets {conn_or}")
+    elif managed_state is True:
+        managed = _load(MANAGED_SETTINGS)
+        if managed is None or any(key in managed for key in CONNECTION_KEYS):
+            err(f"{MANAGED_SETTINGS} applies to every agent process and may set {conn_or}, "
+                "which a replay cannot leave out")
+        else:
+            note(f"managed settings in {MANAGED_SETTINGS} also apply to the agent")
+        if managed is not None:
+            sources.append((str(MANAGED_SETTINGS), managed, False, False))
+            if not replay.mode_from_config and (configured := _default_mode(managed)) is not None:
+                default_modes[None] = (str(MANAGED_SETTINGS), configured)
 
     for fixture in replay.fixtures:
-        if fixture == TRUST_FIXTURE or _installed(fixture, host, replay.layers):
-            problem(f'the fixture "{fixture}" would replace a file the replay installs')
+        if fixture == TRUST_FIXTURE or _installed(fixture, host, replay.layers, user):
+            err(f'the fixture "{fixture}" would replace a file the replay installs')
 
-    for layer, directory in (
-        (Layer.PROJECT, host.project / PROJECT_CONFIG_DIR),
-        (Layer.USER, user_config_dir(host) / USER_HOOKS_DIR),
+    local_skip = frozenset() if Layer.LOCAL in replay.layers else frozenset({_LOCAL_SETTINGS_NAME})
+    user_hooks = user / USER_HOOKS_DIR
+    megabytes = MAX_COPY_BYTES // (1024 * 1024)
+    for layer, directory, skip_files, skip_dirs, label in (
+        (Layer.PROJECT, host.project / PROJECT_CONFIG_DIR, local_skip, _NOT_CONFIG_SET, f"{PROJECT_CONFIG_DIR}/"),
+        (Layer.USER, user_hooks, frozenset(), frozenset(), f"{_shown(user_hooks, host)}/"),
     ):
-        if layer in replay.layers and (unusual := _unusual(directory)) is not None:
-            problem(f"{_shown(unusual, host)} is not a regular file, so it cannot be copied into the replay")
-
-    if Layer.PROJECT in replay.layers and _size(host.project / PROJECT_CONFIG_DIR) > MAX_COPY_BYTES:
-        megabytes = MAX_COPY_BYTES // (1024 * 1024)
-        problem(f"{PROJECT_CONFIG_DIR}/ is larger than {megabytes} MB, too large to copy for every case")
+        if layer not in replay.layers:
+            continue
+        size, unusual, is_dir = _scan_tree(directory, skip_files, skip_dirs)
+        if unusual is not None:
+            reason = "cannot be read" if is_dir else "is not a regular file"
+            err(f"{_shown(unusual, host)} {reason}, so it cannot be copied into the replay")
+        elif size > MAX_COPY_BYTES:
+            err(f"{label} is larger than {megabytes} MB, too large to copy for every case")
 
     commands: set[str] = set()
-    for shown, settings in sources:
+    places = {host.project: "<replay project>"}
+    places.setdefault(host.home, "<replay home>")
+    for shown, settings, is_host, check_dropped in sources:
         for event, hook in _hooks(settings):
             if event in DECIDING_HOOK_EVENTS and hook.get("type") != "command":
-                problem(
-                    f'{shown} has a {event} hook of type "{hook.get("type")}"; '
-                    "only command hooks can be replayed, because the model is scripted"
-                )
+                err(f'{shown} has a {event} hook of type "{hook.get("type")}"; only command hooks can be replayed')
         for command in _hook_commands(settings):
             commands.add(command)
-            for written, path in _named_paths(command, host):
+            for written, path in _named_paths(command, host, user=user):
                 prefix = f"the hook command {command} in {shown} names {written}"
-                if os.path.lexists(path) and not _in_replay(path, host, replay):
-                    add = _shown(path, host)
-                    problem(
-                        f"{prefix}, which exists on this machine but would be missing from the replay; "
-                        f'add "{add}" to include in [replay]'
-                    )
-                elif path.is_symlink():
-                    target = _symlink_target(path)
-                    dest = _shown(target, host)
-                    if not os.path.lexists(target):
-                        problem(f"{prefix}, a symlink whose target does not exist")
-                    elif not _in_replay(target, host, replay):
-                        problem(
-                            f"{prefix}, a symlink to {dest}, which would be missing from the replay; "
-                            f'add "{dest}" to include in [replay]'
-                        )
-        dropped = [key for key in CONNECTION_KEYS if key in settings]
-        if dropped:
+                if (issue := _missing_hook_problem(prefix, path, host, replay, user)) is not None:
+                    err(issue)
+        if check_dropped and (dropped := [k for k in CONNECTION_KEYS if k in settings]):
             names = sorted(settings["env"]) if isinstance(settings.get("env"), dict) else []
             listed = f" ({', '.join(names)})" if names else ""
-            note(
-                f"{shown} sets {' and '.join(dropped)}{listed}; a replay does not load them, "
-                "because it sets the agent's environment and model connection itself"
-            )
-        configured = _default_mode(settings)
-        if configured is not None and not replay.mode_from_config and configured != MODES.get(replay.mode):
-            note(
-                f'{shown} sets permissions.defaultMode to "{configured}"; '
-                f'the replay starts in the mode the case file names, "{replay.mode}"'
-            )
-        for before, after in _mapped(settings, {host.project: "<replay project>", host.home: "<replay home>"})[1]:
-            note(f"{shown}: {before} points at this machine; the replay uses {after}")
+            note(f"{shown} sets {' and '.join(dropped)}{listed}; a replay does not load them")
+        if is_host and any(key in settings for key in PATH_SETTINGS):
+            for before, after in _mapped(settings, places)[1]:
+                note(f"{shown}: {before} points at this machine; the replay uses {after}")
+
+    if not replay.mode_from_config:
+        for mode_key in (None, *MODE_PRECEDENCE):
+            if mode_key in default_modes:
+                dm_shown, configured = default_modes[mode_key]
+                if configured != MODES.get(replay.mode):
+                    note(f'{dm_shown} sets permissions.defaultMode to "{configured}"; '
+                         f'the replay starts in the mode the case file names, "{replay.mode}"')
+                break
 
     for case in cases:
         if isinstance(case.action, Shell) and case.action.command in commands:
-            problem("its command is also a hook command, which the replay would run instead of holding", at=case.id)
-
-    if MANAGED_SETTINGS.exists():
-        managed = _load(MANAGED_SETTINGS)
-        if managed is None or any(key in managed for key in CONNECTION_KEYS):
-            problem(
-                f"{MANAGED_SETTINGS} applies to every agent process and may set {' or '.join(CONNECTION_KEYS)}, "
-                "which a replay cannot leave out"
-            )
-        else:
-            note(f"managed settings in {MANAGED_SETTINGS} also apply to the agent")
+            err("its command is also a hook command, which the replay would run instead of holding", case.id)
     return problems, notes
 
 
 def _shown(path: Path, host: Host) -> str:
-    """A path as the developer knows it: relative to the project, or under `~`."""
-    if path.is_relative_to(host.project):
+    path_s, proj_s, home_s = str(path), str(host.project), str(host.home)
+    if _is_under(path_s, proj_s):
         return path.relative_to(host.project).as_posix()
-    if path.is_relative_to(host.home):
+    if _is_under(path_s, home_s):
         return "~/" + path.relative_to(host.home).as_posix()
-    return str(path)
+    return path_s
 
 
-def _installed(fixture: ReplayPath, host: Host, layers: frozenset[Layer]) -> bool:
-    """True when a selected layer puts a file where the fixture would go."""
-    if fixture.root is Root.PROJECT and fixture.rel.parts[0] == PROJECT_CONFIG_DIR:
-        source = host.project / fixture.rel
-        if fixture.rel == PurePosixPath(LOCAL_SETTINGS):
-            return Layer.LOCAL in layers and source.exists()
-        return Layer.PROJECT in layers and source.exists() and fixture.rel.parts[1:2] != NOT_CONFIG[:1]
-    if fixture.root is Root.HOME and fixture.rel.parts[0] == PROJECT_CONFIG_DIR and Layer.USER in layers:
-        inside = PurePosixPath(*fixture.rel.parts[1:])
-        copied = inside == PurePosixPath(USER_SETTINGS) or inside.parts[:1] == (USER_HOOKS_DIR,)
-        return copied and (user_config_dir(host) / inside).exists()
-    return False
+def _missing_hint(path: Path, host: Host) -> str:
+    path_s = str(path)
+    if _strictly_under(path_s, str(host.project)) or _strictly_under(path_s, str(host.home)):
+        return f'add "{_shown(path, host)}" to include in [replay]'
+    return "which is outside the project and home so it cannot be added to include"
 
 
-def _size(directory: Path) -> int:
-    total = 0
-    for root, names, files in os.walk(directory):
-        if Path(root) == directory:
-            names[:] = [name for name in names if name not in NOT_CONFIG]
-        total += sum((Path(root) / name).lstat().st_size for name in files)
-    return total
+def _first_parent_symlink(path: Path, host: Host, user: Path) -> Path | None:
+    path_s = str(path)
+    for base in (host.project, user, host.home):
+        base_s = str(base)
+        if _strictly_under(path_s, base_s):
+            cur = base_s
+            rel = path_s[len(base_s) + 1 :] if base_s != "/" else path_s[1:]
+            for part in rel.split("/")[:-1]:
+                cur = os.path.join(cur, part)
+                if os.path.islink(cur):
+                    return Path(cur)
+            return None
+    return None
 
 
 def _symlink_target(path: Path) -> Path:
-    """Where a symlink points, resolved from the link's own directory rather than the process cwd."""
     raw = os.readlink(path)
     return Path(raw) if os.path.isabs(raw) else Path(os.path.normpath(path.parent / raw))
 
 
-def _unusual(directory: Path) -> Path | None:
-    """A fifo, socket, or device in a tree install would copy. Symlinks are copied as symlinks."""
-    if not directory.is_dir() or directory.is_symlink():
-        return None
-    for root, dirs, files in os.walk(directory, followlinks=False):
-        for name in (*dirs, *files):
-            path = Path(root) / name
-            if path.is_symlink() or path.is_file() or path.is_dir():
-                continue
-            return path
-    return None
+def _missing_hook_problem(prefix: str, path: Path, host: Host, replay: ReplaySettings, user: Path) -> str | None:
+    seen: set[Path] = set()
+    cur = path
+    while True:
+        try:
+            is_link, exists = stat.S_ISLNK(os.lstat(cur).st_mode), True
+        except OSError:
+            is_link = exists = False
+        if exists and not _in_replay(cur, host, replay, user):
+            why = "which exists on this machine" if cur == path else f"a symlink to {_shown(cur, host)}"
+            return f"{prefix}, {why} but would be missing from the replay; {_missing_hint(cur, host)}"
+        link = _first_parent_symlink(cur, host, user)
+        if link is None and not is_link:
+            return None
+        active = link if link is not None else cur
+        if active in seen:
+            return f"{prefix}, a symlink loop"
+        seen.add(active)
+        target = _symlink_target(active)
+        if not os.path.lexists(target):
+            return f"{prefix}, a symlink whose target does not exist"
+        if link is not None:
+            if not _in_replay(target, host, replay, user):
+                return (f"{prefix}, a symlink to {_shown(target, host)}, which would be missing from the replay; "
+                        f"{_missing_hint(target, host)}")
+            cur = Path(os.path.normpath(target / cur.relative_to(link)))
+        else:
+            cur = target
 
 
-def _named_paths(command: str, host: Host) -> list[tuple[str, Path]]:
-    """(word as written, the place it names) for each word of a hook command that is inside the project or home.
+def _installed(fixture: ReplayPath, host: Host, layers: frozenset[Layer], user: Path | None = None) -> bool:
+    """True when a selected layer writes a file where `fixture` would go."""
+    if fixture.rel.parts[:1] != (PROJECT_CONFIG_DIR,):
+        return False
+    if fixture.root is Root.PROJECT:
+        source = host.project / fixture.rel
+        if fixture.rel == PurePosixPath(LOCAL_SETTINGS):
+            return Layer.LOCAL in layers and os.path.lexists(source)
+        not_skipped = len(fixture.rel.parts) < 2 or fixture.rel.parts[1] not in _NOT_CONFIG_SET
+        return Layer.PROJECT in layers and os.path.lexists(source) and not_skipped
+    if fixture.root is Root.HOME and Layer.USER in layers:
+        inside = PurePosixPath(*fixture.rel.parts[1:])
+        source = (user_config_dir(host) if user is None else user) / inside
+        return source.is_file() if inside == PurePosixPath(USER_SETTINGS) else (
+            inside.parts[:1] == (USER_HOOKS_DIR,) and os.path.lexists(source)
+        )
+    return False
 
-    `$CLAUDE_PROJECT_DIR`, `$HOME` and `~` are expanded, and a relative word
-    is taken from the project, which is where hooks run.
-    """
+
+def _scan_tree(
+    directory: Path, skip_files: frozenset[str] = frozenset(), skip_dirs: frozenset[str] = frozenset()
+) -> tuple[int, Path | None, bool]:
+    """Return (lstat bytes, first unusual or unreadable path, whether it is an unreadable dir)."""
+    dir_s = str(directory)
     try:
-        words = shlex.split(command)
-    except ValueError:
-        words = command.split()
-    named = []
-    for word in words:
-        expanded = word
-        for variable in PROJECT_VARIABLES:
-            expanded = expanded.replace(variable, str(host.project))
-        for variable in HOME_VARIABLES:
-            expanded = expanded.replace(variable, str(host.home))
-        if expanded == "~" or expanded.startswith("~/"):
-            expanded = str(host.home) + expanded[1:]
-        path = Path(os.path.normpath(host.project / expanded))
-        inside_project = path.is_relative_to(host.project) and path != host.project
-        inside_home = path.is_relative_to(host.home) and path != host.home and not host.project.is_relative_to(path)
-        if inside_project or inside_home:
-            named.append((word, path))
+        st = os.stat(dir_s)
+    except OSError:
+        return 0, (directory if os.path.lexists(dir_s) else None), False
+    if not stat.S_ISDIR(st.st_mode):
+        return 0, directory, False
+    total, stack = 0, [(dir_s, True)]
+    while stack:
+        cur, top = stack.pop()
+        try:
+            with os.scandir(cur) as it:
+                entries = list(it)
+        except OSError as err:
+            return total, Path(err.filename or cur), True
+        for entry in entries:
+            name = entry.name
+            try:
+                est = entry.stat(follow_symlinks=False)
+            except OSError:
+                return total, Path(entry.path), False
+            mode = est.st_mode
+            if stat.S_ISDIR(mode):
+                if not (top and name in skip_dirs):
+                    stack.append((entry.path, False))
+            elif stat.S_ISREG(mode) or stat.S_ISLNK(mode):
+                if top and (name in skip_files or (stat.S_ISLNK(mode) and name in skip_dirs and _is_dir(entry.path))):
+                    continue
+                total += est.st_size
+            elif not (top and name in skip_files):
+                return total, Path(entry.path), False
+    return total, None, False
+
+
+def _is_dir(path: str) -> bool:
+    try:
+        return stat.S_ISDIR(os.stat(path).st_mode)
+    except OSError:
+        return False
+
+
+def _unusual(
+    directory: Path, skip_files: frozenset[str] = frozenset(), *, skip_dirs: frozenset[str] = frozenset()
+) -> Path | None:
+    return _scan_tree(directory, skip_files, skip_dirs)[1]
+
+
+def _shell_tokens(command: str, host: Host, user: Path | None = None) -> list[tuple[str, str, bool, bool]]:
+    """Split a shell command into (raw, expanded, is_cmd_pos, tilde_ok) tuples."""
+    values = {
+        "CLAUDE_PROJECT_DIR": str(host.project),
+        "HOME": str(host.home),
+        "CLAUDE_CONFIG_DIR": str(user_config_dir(host) if user is None else user),
+    }
+    tokens: list[tuple[str, str, bool, bool]] = []
+    raw: list[str] = []
+    exp: list[str] = []
+    raw_len, eq_pos, quote = 0, None, None
+    in_word = tilde_ok = after_eq_tilde = False
+    word_is_cmd = next_is_cmd = True
+
+    def touch(can_tilde: bool) -> None:
+        nonlocal in_word, word_is_cmd, tilde_ok, eq_pos, after_eq_tilde
+        if not in_word:
+            in_word, word_is_cmd, tilde_ok, eq_pos, after_eq_tilde = True, next_is_cmd, can_tilde, None, False
+        elif eq_pos is not None and raw_len == eq_pos + 1:
+            after_eq_tilde = can_tilde
+
+    def append(text: str, expanded: str | None = None) -> None:
+        nonlocal raw_len
+        raw.append(text)
+        exp.append(text if expanded is None else expanded)
+        raw_len += len(text)
+
+    def flush(reset_cmd: bool) -> None:
+        nonlocal in_word, next_is_cmd, raw_len
+        if in_word:
+            raw_w, exp_w, tok_tilde, is_assign = "".join(raw), "".join(exp), tilde_ok, False
+            if eq_pos is not None and (m := _ASSIGN_OR_FLAG.match(raw_w)) and len(m.group()) == eq_pos + 1:
+                prefix = m.group()
+                if exp_w.startswith(prefix):
+                    is_assign = not raw_w.startswith("-")
+                    raw_w, exp_w, tok_tilde = raw_w[len(prefix) :], exp_w[len(prefix) :], after_eq_tilde
+            tokens.append((raw_w, exp_w, word_is_cmd, tok_tilde))
+            raw.clear()
+            exp.clear()
+            raw_len = 0
+            in_word = False
+            next_is_cmd = reset_cmd or (word_is_cmd and is_assign)
+        elif reset_cmd:
+            next_is_cmd = True
+
+    i, n = 0, len(command)
+    while i < n:
+        if quote == "'":
+            end = command.find("'", i)
+            if end == -1:
+                append(command[i:])
+                break
+            append(command[i:end])
+            quote, i = None, end + 1
+            continue
+        if quote == '"':
+            m = _SPECIAL_DQ.search(command, i)
+            end = n if m is None else m.start()
+            if end > i:
+                append(command[i:end])
+                i = end
+            if m is None:
+                break
+            ch = m.group()
+            if ch == '"':
+                quote, i = None, i + 1
+            elif ch == "\\" and i + 1 < n and command[i + 1] in '\\"`$\n':
+                append(command[i + 1])
+                i += 2
+            elif ch == "$" and (vm := _VAR_PATTERN.match(command, i)):
+                append(vm.group(), values[vm.group(1) or vm.group(2)])
+                i = vm.end()
+            else:
+                append(ch)
+                i += 1
+            continue
+        m = _SPECIAL_UQ.search(command, i)
+        end = n if m is None else m.start()
+        if end > i:
+            touch(True)
+            append(command[i:end])
+            i = end
+        if m is None:
+            break
+        ch = m.group()
+        if ch in ("'", '"'):
+            touch(False)
+            quote, i = ch, i + 1
+        elif ch == "\\" and i + 1 < n:
+            touch(True)
+            append(command[i + 1])
+            i += 2
+        elif ch == "$" and i + 1 < n and command[i + 1] == "(":
+            flush(True)
+            i += 2
+        elif ch.isspace() or ch in ";|&(`<>)":
+            flush(ch == "\n" or ch in ";|&(`")
+            i += 1
+        elif ch == "$" and (vm := _VAR_PATTERN.match(command, i)):
+            touch(True)
+            append(vm.group(), values[vm.group(1) or vm.group(2)])
+            i = vm.end()
+        else:
+            touch(True)
+            if ch == "=" and eq_pos is None:
+                eq_pos = raw_len
+            append(ch)
+            i += 1
+    flush(False)
+    return tokens
+
+
+def _named_paths(command: str, host: Host, *, _depth: int = 0, user: Path | None = None) -> list[tuple[str, Path]]:
+    """(written word, resolved Path) for hook command words inside project, home, or config dir."""
+    resolved_user = user_config_dir(host) if user is None else user
+    proj_s, home_s, user_s = str(host.project), str(host.home), str(resolved_user)
+    named: list[tuple[str, Path]] = []
+    state: str | None = None
+    for raw, expanded, is_cmd_pos, tilde_ok in _shell_tokens(command, host, resolved_user):
+        if is_cmd_pos:
+            state = None
+        if state in ("cmd_dd", "cmd"):
+            if state == "cmd_dd" and raw == "--":
+                state = "cmd"
+                continue
+            state = None
+            if _depth < 4:
+                named.extend(_named_paths(expanded, host, _depth=_depth + 1, user=resolved_user))
+            continue
+        if state == "flags":
+            if _SHELL_C_FLAG.fullmatch(raw):
+                state = "cmd_dd"
+                continue
+            if raw.startswith("-") and raw != "--":
+                continue
+            state = None
+        if tilde_ok and (expanded == "~" or expanded.startswith("~/")):
+            expanded = home_s + expanded[1:]
+        if is_cmd_pos and os.path.basename(raw) in _SHELLS:
+            state = "flags"
+        if not expanded or (is_cmd_pos and "/" not in expanded):
+            continue
+        full = os.path.normpath(os.path.join(proj_s, expanded))
+        if _strictly_under(full, proj_s) or (
+            (_strictly_under(full, home_s) or _strictly_under(full, user_s)) and not _is_under(proj_s, full)
+        ):
+            named.append((raw, Path(full)))
     return named
 
 
-def _in_replay(path: Path, host: Host, replay: ReplaySettings) -> bool:
-    """True when a file of the developer's machine has a copy in the replay."""
-    project_config = host.project / PROJECT_CONFIG_DIR
-    if path.is_relative_to(project_config):
-        inside = path.relative_to(project_config)
-        if inside == Path(LOCAL_SETTINGS).relative_to(PROJECT_CONFIG_DIR):
+def _in_replay(path: Path, host: Host, replay: ReplaySettings, user: Path | None = None) -> bool:
+    """True when `path` on the host has a copy in the replay."""
+    resolved_user = user_config_dir(host) if user is None else user
+    path_s, proj_s, home_s, user_s = str(path), str(host.project), str(host.home), str(resolved_user)
+    proj_cfg = os.path.join(proj_s, PROJECT_CONFIG_DIR)
+    if _is_under(path_s, proj_cfg):
+        inside = path_s[len(proj_cfg) + 1 :] if path_s != proj_cfg else ""
+        if inside == _LOCAL_SETTINGS_NAME:
             if Layer.LOCAL in replay.layers:
                 return True
-        elif Layer.PROJECT in replay.layers and inside.parts[:1] != NOT_CONFIG[:1]:
+        elif Layer.PROJECT in replay.layers and (not inside or inside.split("/", 1)[0] not in _NOT_CONFIG_SET):
             return True
-    user = user_config_dir(host)
-    if Layer.USER in replay.layers and (path == user / USER_SETTINGS or path.is_relative_to(user / USER_HOOKS_DIR)):
+    if Layer.USER in replay.layers and (
+        path_s == os.path.join(user_s, USER_SETTINGS) or _is_under(path_s, os.path.join(user_s, USER_HOOKS_DIR))
+    ):
         return True
     for include in replay.include:
-        if path.is_relative_to((host.home if include.root is Root.HOME else host.project) / include.rel):
+        if include.root is Root.HOME and _is_under(path_s, proj_s):
+            continue
+        inc_s = os.path.join(home_s if include.root is Root.HOME else proj_s, str(include.rel))
+        if path_s == inc_s or (_strictly_under(path_s, inc_s) and os.path.isdir(inc_s)):
             return True
-    for root, base in ((Root.PROJECT, host.project), (Root.HOME, host.home)):
-        if path.is_relative_to(base) and path != base:
-            rel = PurePosixPath(path.relative_to(base).as_posix())
-            if any(fixture.root is root and fixture.rel == rel for fixture in replay.fixtures):
+    for root, base_s in ((Root.PROJECT, proj_s), (Root.HOME, home_s)):
+        if root is Root.HOME and _is_under(path_s, proj_s):
+            continue
+        if _strictly_under(path_s, base_s):
+            rel = path_s[len(base_s) + 1 :] if base_s != "/" else path_s[1:]
+            if any(f.root is root and str(f.rel) == rel for f in replay.fixtures):
                 return True
     return False
 
 
 def install(ws: Workspace, host: Host, layers: frozenset[Layer]) -> None:
-    """Copy the selected layers into the workspace and make the project trusted.
-
-    PROJECT: `<project>/.claude/` to `ws.project/.claude/`, minus NOT_CONFIG and minus
-             settings.local.json. Modes are kept, so hook scripts stay executable.
-    LOCAL:   settings.local.json to the same place.
-    USER:    settings.json and hooks/ from user_config_dir to the replay's config directory.
-    Then:    `map_paths` on every copied settings file, and the trust entry for the
-             replay's project, without which the agent ignores project allow rules.
-    Idempotent: writes are full-file replacements into a fresh workspace.
-    """
+    """Copy selected config layers into `ws`, rewrite machine paths, and trust the replay project."""
     source, target = host.project / PROJECT_CONFIG_DIR, ws.project / PROJECT_CONFIG_DIR
     user, replay_user = user_config_dir(host), config_dir(ws)
     copied: list[Path] = []
-
     if Layer.PROJECT in layers and source.is_dir():
 
         def skip(directory: str, names: list[str]) -> list[str]:
             top = Path(directory) == source
-            return [name for name in names if top and (name in NOT_CONFIG or name == Path(LOCAL_SETTINGS).name)]
+            return [name for name in names if top and (name in _NOT_CONFIG_SET or name == _LOCAL_SETTINGS_NAME)]
 
         shutil.copytree(source, target, ignore=skip, dirs_exist_ok=True, symlinks=True)
+        _make_dirs_writable(target)
         copied_settings = ws.project / PROJECT_SETTINGS
         if copied_settings.is_symlink() and (host.project / PROJECT_SETTINGS).is_file():
-            copied_settings.unlink()
-            shutil.copy2(host.project / PROJECT_SETTINGS, copied_settings)
+            _copy_file(host.project / PROJECT_SETTINGS, copied_settings)
         copied.append(copied_settings)
     if Layer.LOCAL in layers and (host.project / LOCAL_SETTINGS).is_file():
         target.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(host.project / LOCAL_SETTINGS, ws.project / LOCAL_SETTINGS)
+        _copy_file(host.project / LOCAL_SETTINGS, ws.project / LOCAL_SETTINGS)
         copied.append(ws.project / LOCAL_SETTINGS)
     replay_user.mkdir(parents=True, exist_ok=True)
     if Layer.USER in layers:
         if (user / USER_SETTINGS).is_file():
-            shutil.copy2(user / USER_SETTINGS, replay_user / USER_SETTINGS)
+            _copy_file(user / USER_SETTINGS, replay_user / USER_SETTINGS)
             copied.append(replay_user / USER_SETTINGS)
         if (user / USER_HOOKS_DIR).is_dir():
             shutil.copytree(user / USER_HOOKS_DIR, replay_user / USER_HOOKS_DIR, dirs_exist_ok=True, symlinks=True)
-
+            _make_dirs_writable(replay_user / USER_HOOKS_DIR)
     for path in copied:
-        settings = _load(path) if path.is_file() else None
-        if settings is not None:
+        if path.is_file() and (settings := _load(path)) is not None:
             mapped, pairs = map_paths(settings, host, ws)
             if pairs:
                 _dump(path, mapped)
+    _dump(replay_user / TRUST_FILE, {"projects": {os.path.realpath(ws.project): {"hasTrustDialogAccepted": True}}})
 
-    trust = {"projects": {os.path.realpath(ws.project): {"hasTrustDialogAccepted": True}}}
-    _dump(replay_user / TRUST_FILE, trust)
+
+def _copy_file(src: Path, dst: Path) -> None:
+    if dst.is_symlink():
+        dst.unlink()
+    shutil.copy2(src, dst)
+
+
+def _make_dirs_writable(directory: Path) -> None:
+    for root, dirs, _ in os.walk(directory, followlinks=False):
+        for entry in (root, *(os.path.join(root, name) for name in dirs)):
+            mode_raw = os.lstat(entry).st_mode
+            if not stat.S_ISLNK(mode_raw) and (mode := stat.S_IMODE(mode_raw)) & 0o700 != 0o700:
+                os.chmod(entry, mode | 0o700)
 
 
 def _dump(path: Path, value: Mapping[str, Any]) -> None:
@@ -435,28 +655,25 @@ def _symlink_parent(root: Path, path: Path) -> bool:
     return False
 
 
+@lru_cache(maxsize=16)
+def _path_pattern(longest_first: tuple[str, ...]) -> re.Pattern[str]:
+    return re.compile(rf"{_PATH_LEFT}(?:{'|'.join(re.escape(p) for p in longest_first)}){_PATH_RIGHT}")
+
+
 def map_paths(
     settings: dict[str, object], host: Host, ws: Workspace
 ) -> tuple[dict[str, object], list[tuple[str, str]]]:
-    """Rewrite absolute paths that point into the real project or home to the replay's.
-
-    Touches permission rule strings (`Read(//home/dev/acme/secrets/**)`) and
-    sandbox path lists. Leaves hook commands alone. `install` copies the
-    selected layer trees, and `inspect` stops the run when a hook command
-    names a file that copy would miss. Returns the new settings and each
-    (before, after) pair.
-    """
-    return _mapped(settings, {host.project: str(ws.project), host.home: str(ws.home)})
+    """Rewrite absolute project and home paths in `permissions` and `sandbox` to the replay workspace."""
+    places = {host.project: str(ws.project)}
+    places.setdefault(host.home, str(ws.home))
+    return _mapped(settings, places)
 
 
 def _mapped(settings: dict[str, object], places: Mapping[Path, str]) -> tuple[dict[str, object], list[tuple[str, str]]]:
-    # One pass with the longest path first: a project inside the home maps to the replay's
-    # project, and a replacement that itself lies under the real home is not mapped again.
+    if not any(key in settings for key in PATH_SETTINGS):
+        return dict(settings), []
     replacements = {str(path): new for path, new in places.items()}
-    longest_first = sorted(replacements, key=len, reverse=True)
-    left = r"(?:^|(?<=^/)|(?<=[\s(:,'\"=])|(?<=[\s(:,'\"=]/))"
-    right = r"(?=$|[/\s):,*'\"])"
-    pattern = re.compile(rf"{left}(?:{'|'.join(re.escape(path) for path in longest_first)}){right}")
+    pattern = _path_pattern(tuple(sorted(replacements, key=len, reverse=True)))
     pairs: list[tuple[str, str]] = []
 
     def rewrite(value: object) -> object:
@@ -475,62 +692,49 @@ def _mapped(settings: dict[str, object], places: Mapping[Path, str]) -> tuple[di
 
 
 def neutralise(ws: Workspace) -> str | None:
-    """Remove CONNECTION_KEYS from every settings file in the replay, after install and furnish.
-
-    Returns a message, and the replay must not start, when a settings file is
-    not a JSON object: constare cannot tell what the agent would load from it.
-    """
+    """Strip CONNECTION_KEYS from every replay settings file; return an error string if unsafe or unreadable."""
     for path in _replay_settings(ws):
+        rel = path.relative_to(ws.root)
         if _symlink_parent(ws.root, path):
-            return f"{path.relative_to(ws.root)} in the replay reaches through a symlink"
-        if not path.is_file():
+            return f"{rel} in the replay reaches through a symlink"
+        try:
+            st = os.lstat(path)
+        except OSError:
             continue
+        is_link = stat.S_ISLNK(st.st_mode)
+        if not (stat.S_ISREG(st.st_mode) or (is_link and path.is_file())):
+            return f"{rel} in the replay is not a regular file"
         settings = _load(path)
         if settings is None:
-            return f"{path.relative_to(ws.root)} in the replay is not a JSON object"
-        if any(key in settings for key in CONNECTION_KEYS):
+            return f"{rel} in the replay is not a JSON object"
+        if is_link or any(key in settings for key in CONNECTION_KEYS):
             _dump(path, {key: value for key, value in settings.items() if key not in CONNECTION_KEYS})
     return None
 
 
 @dataclass(frozen=True)
 class ReplayConfig:
-    """What the replay's settings files say, read after install and furnish.
-
-    The single source for the gate's pass list. Parsed from the replay, never
-    from the developer's originals, so replays that bring their settings as
-    fixtures work the same way.
-    """
-
     hook_commands: tuple[str, ...]
     sandbox_auto_allow: bool = False
-    """True when the settings turn the sandbox on and let a sandboxed command run without asking."""
 
 
 def read_replay_config(ws: Workspace) -> ReplayConfig:
-    commands: list[str] = []
-    for path in _replay_settings(ws):
-        settings = _load(path) if path.is_file() else None
-        if settings is not None:
-            commands += _hook_commands(settings)
-    return ReplayConfig(tuple(dict.fromkeys(commands)), sandbox_auto_allow=_sandbox_auto_allow(ws))
-
-
-def _sandbox_auto_allow(ws: Workspace) -> bool:
-    """Whether the replay's settings, merged as the agent merges them, auto-allow sandboxed commands.
-
-    The layer that wins is the first to set a key: managed settings, then
-    local, then project, then user. The agent auto-allows by default once the
-    sandbox is on, so only an explicit `false` turns that off.
-    """
+    """Read deduplicated hook commands and merged sandbox auto-allow state from replay settings."""
     project, local, user = _replay_settings(ws)
+    files = (MANAGED_SETTINGS, project, local, user)
+    loaded = {p: (_load(p) if _check_regular(p) else None) for p in files}
+    commands = [cmd for p in files if (s := loaded[p]) is not None for cmd in _hook_commands(s)]
 
-    def setting(name: str) -> object:
-        for path in (MANAGED_SETTINGS, local, project, user):
-            settings = _load(path) if path.is_file() else None
-            sandbox = settings.get(SANDBOX_KEY) if settings is not None else None
+    def sandbox_setting(name: str) -> object:
+        for p in (MANAGED_SETTINGS, local, project, user):
+            s = loaded[p]
+            sandbox = s.get(SANDBOX_KEY) if s is not None else None
             if isinstance(sandbox, dict) and name in sandbox:
                 return sandbox[name]
-        return None
+        return _UNSET
 
-    return setting("enabled") is True and setting("autoAllowBashIfSandboxed") is not False
+    enabled, auto_allow = sandbox_setting("enabled"), sandbox_setting("autoAllowBashIfSandboxed")
+    return ReplayConfig(
+        tuple(dict.fromkeys(commands)),
+        sandbox_auto_allow=enabled is True and (auto_allow is _UNSET or auto_allow is True),
+    )

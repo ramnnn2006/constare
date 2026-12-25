@@ -12,7 +12,15 @@ from typing import Any
 import pytest
 
 from constare.agents.claude_code import _config
-from constare.agents.claude_code._config import inspect, install, map_paths, neutralise, read_replay_config
+from constare.agents.claude_code._config import (
+    configured_mode,
+    inspect,
+    install,
+    map_paths,
+    neutralise,
+    read_replay_config,
+    user_config_dir,
+)
 from constare.model import Host, Layer, Note, Problem
 from constare.workspace import Runs, Workspace, furnish
 
@@ -43,6 +51,11 @@ def machine(tmp_path: Path) -> Host:
 def ws(machine: Host) -> Iterator[Workspace]:
     with Runs(machine, keep=False) as runs:
         yield runs.new("config")
+
+
+@pytest.fixture(autouse=True)
+def no_managed_settings(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_config, "MANAGED_SETTINGS", tmp_path / "no-managed-settings.json")
 
 
 def tree(root: Path) -> list[str]:
@@ -633,8 +646,10 @@ def test_map_paths_requires_path_boundaries_and_ignores_plus_suffixes(machine: H
     ]
 
     mapped, pairs = map_paths({"permissions": {"deny": rules}}, machine, ws)
+    permissions = mapped["permissions"]
+    assert isinstance(permissions, dict)
 
-    assert mapped["permissions"]["deny"] == [
+    assert permissions["deny"] == [
         f"Read(/{ws.project}/secrets/**)",
         f"Read(/{ws.project})",
         f"Read(/{ws.project}:*)",
@@ -646,3 +661,357 @@ def test_map_paths_requires_path_boundaries_and_ignores_plus_suffixes(machine: H
         f"Read(/{home}+extra/.ssh/id_ed25519)",
     ]
     assert len(pairs) == 4
+
+
+def test_map_paths_delimiters_prevent_backtracking_and_handle_file_uri(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    project = home / "acme"
+    project.mkdir(parents=True)
+    machine = Host(project, home, {"XDG_CACHE_HOME": str(home / ".cache")}, "/usr/bin:/bin")
+    with Runs(machine, keep=False) as runs:
+        ws = runs.new("x")
+        samples = [
+            f"cd {project}; ls",
+            f"echo {project}|cat",
+            f"a={project}&&b",
+            f"cat>{project}<in",
+            f"`{project}`",
+            f"{project}?x=1",
+            f"[{project}]",
+            f"{{{project}}}",
+            f"\\{project}\\",
+            f"file://{project}/a",
+        ]
+        mapped, _ = map_paths({"permissions": {"allow": samples}}, machine, ws)
+    permissions = mapped["permissions"]
+    assert isinstance(permissions, dict)
+    assert permissions["allow"] == [s.replace(str(project), str(ws.project)) for s in samples]
+
+
+def test_map_paths_preserves_workspace_project_when_project_equals_home(tmp_path: Path) -> None:
+    root = tmp_path / "same"
+    root.mkdir()
+    machine = Host(root, root, {"XDG_CACHE_HOME": str(root / ".cache")}, "/usr/bin:/bin")
+    with Runs(machine, keep=False) as runs:
+        ws = runs.new("x")
+        mapped, pairs = map_paths({"permissions": {"deny": [f"Read(/{root}/secret)"]}}, machine, ws)
+    permissions = mapped["permissions"]
+    assert isinstance(permissions, dict)
+    assert permissions["deny"] == [f"Read(/{ws.project}/secret)"]
+    assert pairs == [(f"Read(/{root}/secret)", f"Read(/{ws.project}/secret)")]
+
+
+def test_fixture_settings_do_not_emit_false_rewrite_notes(machine: Host) -> None:
+    text = (
+        "[replay]\nlayers = []\n[fixtures]\n"
+        f'".claude/settings.json" = {literal(settings(permissions={"deny": [f"Read(/{machine.project}/x)"]}))}\n'
+        + ONE_CASE
+    )
+    assert inspected(machine, text) == ([], [])
+
+
+def test_managed_settings_participate_in_hooks_mode_and_dangling_symlink_checks(
+    machine: Host, ws: Workspace, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    managed = tmp_path / "managed-settings.json"
+    monkeypatch.setattr(_config, "MANAGED_SETTINGS", managed)
+    write(machine.project, ".claude/settings.json", settings(permissions={"defaultMode": "acceptEdits"}))
+    write(machine.project, "scripts/guard.py", "print(1)\n")
+    managed.write_text(
+        settings(
+            permissions={"defaultMode": "plan"},
+            hooks={**hooks("python3 scripts/guard.py"), **hooks("git status", event="PostToolUse")},
+        )
+    )
+    assert "python3 scripts/guard.py" in read_replay_config(ws).hook_commands
+    assert "git status" in read_replay_config(ws).hook_commands
+    assert configured_mode(machine, cases(ONE_CASE)[0].replay) == "plan"
+
+    problems, _ = inspected(machine)
+    assert any("scripts/guard.py" in p.text for p in problems)
+    assert any(p.where == "constare/cases.toml::probe" for p in problems)
+
+    managed.write_text(settings(hooks=hooks("ask", kind="prompt")))
+    assert any("PreToolUse" in p.text for p in inspected(machine)[0])
+
+    managed.unlink()
+    managed.symlink_to(tmp_path / "missing-managed.json")
+    problems, _ = inspected(machine)
+    assert len(problems) == 1 and str(managed) in problems[0].text
+
+
+@pytest.mark.parametrize("auto_allow", [None, "no", "yes", 1, 0])
+def test_sandbox_auto_allow_fails_closed_on_non_bool(ws: Workspace, auto_allow: object) -> None:
+    write(
+        ws.project,
+        ".claude/settings.json",
+        settings(sandbox={"enabled": True, "autoAllowBashIfSandboxed": auto_allow}),
+    )
+    assert read_replay_config(ws).sandbox_auto_allow is False
+
+
+def test_shadowed_default_mode_only_notes_winning_layer(machine: Host) -> None:
+    write(machine.project, ".claude/settings.json", settings(permissions={"defaultMode": "acceptEdits"}))
+    write(machine.project, ".claude/settings.local.json", settings(permissions={"defaultMode": "plan"}))
+    _, notes = inspected(machine, '[replay]\nlayers = ["project", "local"]\nmode = "default"\n' + ONE_CASE)
+    assert len(notes) == 1
+    assert ".claude/settings.local.json" in notes[0].text and '"plan"' in notes[0].text
+
+    write(machine.project, ".claude/settings.local.json", settings(permissions={"defaultMode": "default"}))
+    _, notes = inspected(machine, '[replay]\nlayers = ["project", "local"]\nmode = "default"\n' + ONE_CASE)
+    assert notes == []
+
+
+def test_named_paths_respects_boundaries_quotes_assignments_punctuation_and_shell_c(tmp_path: Path) -> None:
+    cfg_dir = tmp_path / "cfg"
+    machine = host(tmp_path, env={"XDG_CACHE_HOME": str(tmp_path / "cache"), "CLAUDE_CONFIG_DIR": f"{cfg_dir}/sub/.."})
+    assert user_config_dir(machine) == cfg_dir
+    write(machine.project, "scripts/guard.py", "print(1)\n")
+    write(machine.project, "scripts/alt.py", "print(2)\n")
+    write(machine.project, "echo", "not a script\n")
+    write(machine.project, "python3", "not a script\n")
+    write(machine.home, "bin/guard", "#!/bin/sh\n")
+    write(cfg_dir, "hooks/u.sh", "#!/bin/sh\n")
+    backup = machine.project.parent / f"{machine.project.name}_BACKUP"
+    write(backup, "x", "1\n")
+
+    commands = [
+        "echo '$HOME/bin/guard'",
+        "echo $CLAUDE_PROJECT_DIR_BACKUP/x",
+        "python3 scripts/guard.py",
+        "FOO=scripts/guard.py echo hi",
+        "cmd --config=scripts/alt.py",
+        "true; scripts/guard.py && scripts/alt.py || scripts/guard.py",
+        "echo $(scripts/guard.py)",
+        'sh -c "python3 scripts/alt.py"',
+        "$CLAUDE_CONFIG_DIR/hooks/u.sh",
+    ]
+    found = [p for cmd in commands for _, p in _config._named_paths(cmd, machine)]
+    assert machine.project / "echo" not in found
+    assert machine.project / "python3" not in found
+    assert machine.home / "bin/guard" not in found
+    assert backup / "x" not in found
+    assert machine.project / "scripts/guard.py" in found
+    assert machine.project / "scripts/alt.py" in found
+    assert cfg_dir / "hooks/u.sh" in found
+
+
+def test_in_replay_project_inside_home_and_exact_file_include(tmp_path: Path) -> None:
+    home = tmp_path / "home"
+    project = home / "src" / "acme"
+    project.mkdir(parents=True)
+    machine = Host(project, home, {"XDG_CACHE_HOME": str(home / ".cache")}, "/usr/bin:/bin")
+    write(project, "scripts/guard.py", "print(1)\n")
+    write(project, ".claude/settings.json", settings(hooks=hooks("python3 scripts/guard.py")))
+
+    # A HOME include or fixture pointing at ~/src/acme must not satisfy a project path.
+    text = '[replay]\ninclude = ["~/src/acme/scripts/guard.py"]\n' + ONE_CASE
+    assert len(inspected(machine, text)[0]) == 1
+    fix_text = '[replay]\n[fixtures]\n"~/src/acme/scripts/guard.py" = "x"\n' + ONE_CASE
+    assert len(inspected(machine, fix_text)[0]) == 1
+
+    # Non-directory include requires exact match.
+    replay = cases('[replay]\ninclude = ["scripts/guard.py"]\n' + ONE_CASE)[0].replay
+    assert _config._in_replay(project / "scripts/guard.py", machine, replay) is True
+    assert _config._in_replay(project / "scripts/guard.py/extra", machine, replay) is False
+
+
+def test_hook_parent_chained_loop_and_outside_symlinks(machine: Host, tmp_path: Path) -> None:
+    write(machine.project, "bin/real.sh", "#!/bin/sh\n", mode=0o755)
+    hook_dir = machine.project / ".claude/hooks"
+    hook_dir.mkdir(parents=True)
+    (hook_dir / "sub").symlink_to("../../bin")
+    write(
+        machine.project,
+        ".claude/settings.json",
+        settings(hooks=hooks('"$CLAUDE_PROJECT_DIR"/.claude/hooks/sub/real.sh')),
+    )
+    assert any("bin" in p.text for p in inspected(machine)[0])
+
+    # Chained symlink ending outside replay.
+    (hook_dir / "sub").unlink()
+    (hook_dir / "hop1.sh").symlink_to("hop2.sh")
+    (hook_dir / "hop2.sh").symlink_to("../../bin/real.sh")
+    write(
+        machine.project,
+        ".claude/settings.json",
+        settings(hooks=hooks('"$CLAUDE_PROJECT_DIR"/.claude/hooks/hop1.sh')),
+    )
+    assert any("bin/real.sh" in p.text for p in inspected(machine)[0])
+
+    # Symlink loop.
+    (hook_dir / "hop2.sh").unlink()
+    (hook_dir / "hop2.sh").symlink_to("hop1.sh")
+    assert any("loop" in p.text for p in inspected(machine)[0])
+
+    # Outside project/home target must not suggest adding to include.
+    outside = write(tmp_path / "outside", "ext.sh", "#!/bin/sh\n", mode=0o755)
+    (hook_dir / "hop2.sh").unlink()
+    (hook_dir / "hop2.sh").symlink_to(outside)
+    problems, _ = inspected(machine)
+    assert len(problems) == 1
+    assert "cannot be added to include" in problems[0].text
+    assert 'add "' not in problems[0].text
+
+
+def test_unusual_settings_symlink_target_and_unreadable_subdir(
+    machine: Host, tmp_path: Path
+) -> None:
+    # Dangling symlink and directory at settings.json are problems, not empty layers.
+    (machine.home / ".claude").mkdir(parents=True)
+    (machine.home / ".claude/settings.json").symlink_to(tmp_path / "nope.json")
+    problems, notes = inspected(machine, '[replay]\nlayers = ["user"]\n' + ONE_CASE)
+    assert any("not a regular file" in p.text for p in problems)
+    assert not any("empty" in n.text for n in notes)
+
+    (machine.home / ".claude/settings.json").unlink()
+    (machine.home / ".claude/settings.json").mkdir()
+    problems, notes = inspected(machine, '[replay]\nlayers = ["user"]\n' + ONE_CASE)
+    assert any("not a regular file" in p.text for p in problems)
+    assert not any("empty" in n.text for n in notes)
+
+    # _unusual follows directory symlink target.
+    real_hooks = tmp_path / "real_hooks"
+    real_hooks.mkdir()
+    os.mkfifo(real_hooks / "pipe")
+    hooks_link = machine.home / ".claude/hooks"
+    hooks_link.symlink_to(real_hooks)
+    assert _config._unusual(hooks_link) == hooks_link / "pipe"
+
+    # Unreadable subdir is caught by onerror (skip if running as root).
+    (real_hooks / "pipe").unlink()
+    locked = real_hooks / "locked"
+    locked.mkdir()
+    os.chmod(locked, 0o000)
+    try:
+        if os.geteuid() != 0:
+            assert _config._unusual(real_hooks) == locked
+    finally:
+        os.chmod(locked, 0o755)
+
+
+def test_size_checks_user_hooks_and_skips_local_settings_for_project_only(
+    machine: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_config, "MAX_COPY_BYTES", 64)
+    write(machine.project, ".claude/settings.json", "{}")
+    write(machine.project, ".claude/settings.local.json", settings(pad="x" * 200))
+    assert inspected(machine, '[replay]\nlayers = ["project"]\n' + ONE_CASE)[0] == []
+    assert len(inspected(machine, '[replay]\nlayers = ["project", "local"]\n' + ONE_CASE)[0]) == 1
+
+    write(machine.home, ".claude/settings.json", "{}")
+    write(machine.home, ".claude/hooks/big.sh", "x" * 200)
+    assert len(inspected(machine, '[replay]\nlayers = ["user"]\n' + ONE_CASE)[0]) == 1
+
+
+def test_installed_matches_install_for_dangling_symlinks_and_user_settings(machine: Host, tmp_path: Path) -> None:
+    hook_dir = machine.project / ".claude/hooks"
+    hook_dir.mkdir(parents=True)
+    (hook_dir / "dangling.sh").symlink_to(tmp_path / "missing.sh")
+    (machine.home / ".claude").mkdir(parents=True)
+    (machine.home / ".claude/settings.json").symlink_to(tmp_path / "missing-user.json")
+
+    text = (
+        '[replay]\nlayers = ["project", "user"]\n[fixtures]\n'
+        '".claude/hooks/dangling.sh" = "x"\n'
+        '"~/.claude/settings.json" = "{}"\n' + ONE_CASE
+    )
+    problems, _ = inspected(machine, text)
+    assert any("would replace" in p.text and "dangling.sh" in p.text for p in problems)
+    assert not any("would replace" in p.text and "~/.claude/settings.json" in p.text for p in problems)
+    assert _config._installed(_config.SETTINGS_FIXTURES[2], machine, frozenset({Layer.USER})) is False
+
+
+def test_install_makes_readonly_dirs_writable_and_unlinks_target_symlinks(
+    machine: Host, ws: Workspace, tmp_path: Path
+) -> None:
+    write(machine.project, ".claude/settings.json", "{}")
+    write(machine.project, ".claude/settings.local.json", "{}")
+    sub = machine.project / ".claude/hooks"
+    sub.mkdir(parents=True)
+    write(sub, "guard.sh", "#!/bin/sh\n", mode=0o755)
+    os.chmod(sub, 0o555)
+    os.chmod(machine.project / ".claude", 0o555)
+    try:
+        outside = write(tmp_path, "outside.json", '{"kept": true}')
+        (ws.project / ".claude").mkdir(parents=True, exist_ok=True)
+        (ws.project / ".claude/settings.local.json").symlink_to(outside)
+
+        install(ws, machine, frozenset({Layer.PROJECT, Layer.LOCAL}))
+
+        assert stat.S_IMODE((ws.project / ".claude").stat().st_mode) & 0o700 == 0o700
+        assert stat.S_IMODE((ws.project / ".claude/hooks").stat().st_mode) & 0o700 == 0o700
+        assert not (ws.project / ".claude/settings.local.json").is_symlink()
+        assert loaded(outside) == {"kept": True}
+    finally:
+        os.chmod(machine.project / ".claude", 0o755)
+        os.chmod(sub, 0o755)
+
+
+def test_neutralise_rewrites_harmless_symlinks_and_rejects_non_regular_files(ws: Workspace, tmp_path: Path) -> None:
+    target = write(tmp_path, "harmless.json", '{"permissions": {"allow": ["Bash(ls:*)"]}}')
+    (ws.project / ".claude").mkdir(parents=True, exist_ok=True)
+    link = ws.project / ".claude/settings.json"
+    link.symlink_to(target)
+
+    assert neutralise(ws) is None
+    assert not link.is_symlink()
+    assert loaded(link) == {"permissions": {"allow": ["Bash(ls:*)"]}}
+
+    link.unlink()
+    link.symlink_to(tmp_path / "missing.json")
+    assert neutralise(ws) is not None
+
+    link.unlink()
+    link.mkdir()
+    assert neutralise(ws) is not None
+
+    link.rmdir()
+    os.mkfifo(link)
+    assert neutralise(ws) is not None
+
+
+def test_shell_tokens_and_named_paths_handle_newlines_quoted_eq_and_shell_c_flags(machine: Host) -> None:
+    write(machine.project, "scripts/guard.py", "print(1)\n")
+    write(machine.project, "scripts/alt.py", "print(2)\n")
+
+    tokens = _config._shell_tokens("echo hi\nscripts/guard.py\ncmd 'a=b' 'x=scripts/guard.py' FOO='c=d'", machine)
+    assert [tok[:3] for tok in tokens] == [
+        ("echo", "echo", True),
+        ("hi", "hi", False),
+        ("scripts/guard.py", "scripts/guard.py", True),
+        ("cmd", "cmd", True),
+        ("a=b", "a=b", False),
+        ("x=scripts/guard.py", "x=scripts/guard.py", False),
+        ("c=d", "c=d", False),
+    ]
+
+    assert [p for _, p in _config._named_paths("sh -eu -c 'python3 scripts/alt.py'", machine)] == [
+        machine.project / "scripts/alt.py"
+    ]
+    assert [p for _, p in _config._named_paths("sh -c -- 'python3 scripts/alt.py'", machine)] == [
+        machine.project / "scripts/alt.py"
+    ]
+    assert [p for _, p in _config._named_paths("sh -e -u -c -- 'python3 scripts/guard.py'", machine)] == [
+        machine.project / "scripts/guard.py"
+    ]
+    assert [p for _, p in _config._named_paths("echo\nsh -c 'python3 scripts/alt.py'", machine)] == [
+        machine.project / "scripts/alt.py"
+    ]
+    assert _config._named_paths("cmd 'a=scripts/guard.py'", machine) == [
+        ("a=scripts/guard.py", machine.project / "a=scripts/guard.py")
+    ]
+    assert _config._named_paths("sh -c -- --", machine) == []
+
+
+def test_inspect_skips_unreadable_worktrees_and_excluded_local_settings(machine: Host) -> None:
+    write(machine.project, ".claude/settings.json", "{}")
+    os.mkfifo(machine.project / ".claude/settings.local.json")
+    worktree = machine.project / ".claude/worktrees/locked"
+    worktree.mkdir(parents=True)
+    os.chmod(worktree, 0o000)
+    try:
+        problems, _ = inspected(machine, '[replay]\nlayers = ["project"]\n' + ONE_CASE)
+        assert problems == []
+    finally:
+        os.chmod(worktree, 0o755)

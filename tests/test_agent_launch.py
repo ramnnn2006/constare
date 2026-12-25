@@ -27,7 +27,12 @@ def test_the_agent_reports_its_version_without_a_session(
 ) -> None:
     with ScriptedModel(None) as model:
         result = launch(
-            agent_binary, build_env(agent_ws, agent_host.path, model.port, None), agent_ws, ["--version"], 30
+            agent_binary,
+            build_env(agent_ws, agent_host.path, model.port, None),
+            agent_ws,
+            ["--version"],
+            30,
+            bare=True,
         )
 
     assert isinstance(result, Exited), result
@@ -52,5 +57,6 @@ def test_the_agent_makes_the_scripted_call_and_reports_a_decision(
     assert seen[-1]["type"] == "result"
     metas = [meta for event in seen if event["type"] == "user" for meta in event.get("tool_result_meta") or []]
     assert [meta["id"] for meta in metas] == [call.id]
+    assert isinstance(metas[0].get("permission_decision"), dict) and metas[0]["permission_decision"]
     assert [request.step for request in model.requests if request.had_tools] == [0, 1]
     assert {request.path for request in model.requests} == {"/v1/messages"}

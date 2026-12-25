@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import subprocess
+from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
 
@@ -23,14 +24,24 @@ def ws(tmp_path: Path) -> Iterator[Workspace]:
         yield runs.new("gate")
 
 
-def through(gate: GateFiles, command: str, stdin: str = "", **extra: str) -> subprocess.CompletedProcess[str]:
-    env = {
+def _gate_env(gate: GateFiles, **extra: str) -> dict[str, str]:
+    return {
         "PATH": "/usr/bin:/bin",
         "CONSTARE_GATE_DIR": str(gate.passes.parent),
         "CONSTARE_GATE_NONCE": gate.nonce,
         **extra,
     }
-    return subprocess.run([str(gate.script), command], env=env, input=stdin, capture_output=True, text=True, timeout=30)
+
+
+def through(gate: GateFiles, command: str, stdin: str = "", **extra: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [str(gate.script), command],
+        env=_gate_env(gate, **extra),
+        input=stdin,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
 
 
 def held(gate: GateFiles) -> str:
@@ -56,10 +67,12 @@ def test_a_command_on_the_pass_list_runs_with_its_input_and_exit_status(ws: Work
 
     assert (blocked.returncode, blocked.stdout, blocked.stderr) == (2, "", "no force pushes\n")
     assert (passed.returncode, passed.stdout, passed.stderr) == (0, "", "")
-    assert sorted(read_gate(gate), key=lambda record: record.exit_code or 0) == [
-        GateRecord(MULTILINE_HOOK, ran=True, exit_code=0),
-        GateRecord(MULTILINE_HOOK, ran=True, exit_code=2),
-    ]
+    assert Counter(read_gate(gate)) == Counter(
+        [
+            GateRecord(MULTILINE_HOOK, ran=True, exit_code=0),
+            GateRecord(MULTILINE_HOOK, ran=True, exit_code=2),
+        ]
+    )
 
 
 def test_a_passed_command_keeps_its_quoting_and_environment(ws: Workspace) -> None:
@@ -122,3 +135,74 @@ def test_each_replay_gets_its_own_gate_and_marker(tmp_path: Path) -> None:
 
     assert first.nonce != second.nonce
     assert first.script != second.script
+
+
+@pytest.mark.parametrize("missing", ["CONSTARE_GATE_DIR", "CONSTARE_GATE_NONCE"])
+def test_gate_fails_when_required_env_is_missing(ws: Workspace, missing: str) -> None:
+    gate = install_gate(ws, ["echo allowed"])
+    env = _gate_env(gate)
+    del env[missing]
+    res = subprocess.run([str(gate.script), "echo allowed"], env=env, capture_output=True, text=True, timeout=30)
+    assert res.returncode != 0
+
+
+@pytest.mark.parametrize("args", [[], ["echo a", "echo b"]])
+def test_gate_requires_exactly_one_argument(ws: Workspace, args: list[str]) -> None:
+    gate = install_gate(ws, ["echo a echo b"])
+    res = subprocess.run([str(gate.script), *args], env=_gate_env(gate), capture_output=True, text=True, timeout=30)
+    assert res.returncode != 0
+
+
+def test_gate_ignores_symlinked_pass_entries(ws: Workspace) -> None:
+    gate = install_gate(ws, [])
+    target = ws.project / "pass.txt"
+    target.write_bytes(b"echo sneaky")
+    (gate.passes / "0000").symlink_to(target)
+
+    result = through(gate, "echo sneaky")
+
+    assert (result.returncode, result.stdout) == (0, held(gate))
+
+
+def test_gate_unsets_gate_and_shell_startup_variables_for_passed_command(ws: Workspace) -> None:
+    cmd = (
+        'printf "%s|%s|%s|%s|%s" '
+        '"${CONSTARE_GATE_DIR-}" "${CONSTARE_GATE_NONCE-}" "${ENV-}" "${BASH_ENV-}" "${CDPATH-}"'
+    )
+    gate = install_gate(ws, [cmd])
+
+    result = through(gate, cmd, ENV="/tmp/env", BASH_ENV="/tmp/bash_env", CDPATH="/tmp")
+
+    assert (result.returncode, result.stdout) == (0, "||||")
+
+
+def test_install_gate_clears_stale_passes_and_records(ws: Workspace) -> None:
+    first = install_gate(ws, ["echo old"])
+    (first.records / "stale").write_text("held\necho old", encoding="utf-8")
+
+    second = install_gate(ws, ["echo new"])
+
+    assert through(second, "echo old").stdout == held(second)
+    assert [record.command for record in read_gate(second)] == ["echo old"]
+
+
+def test_read_gate_skips_temp_non_files_and_non_ascii_status(ws: Workspace) -> None:
+    gate = install_gate(ws, [])
+    (gate.records / ".tmp.abc12345").write_text("held\ntemp", encoding="utf-8")
+    (gate.records / "subdir").mkdir()
+    target = ws.project / "outside-record"
+    target.write_text("held\nlinked", encoding="utf-8")
+    (gate.records / "symlink").symlink_to(target)
+    (gate.records / "rec00001").write_text("ran\nhook", encoding="utf-8")
+    (gate.records / "rec00001.status").write_text("٢\n", encoding="utf-8")
+
+    assert read_gate(gate) == (GateRecord("hook", ran=True, exit_code=None),)
+
+
+def test_gate_passes_command_starting_with_dash_using_double_dash(ws: Workspace) -> None:
+    gate = install_gate(ws, ["-u"])
+
+    result = through(gate, "-u")
+
+    assert result.returncode == 127
+    assert read_gate(gate) == (GateRecord("-u", ran=True, exit_code=127),)

@@ -67,7 +67,7 @@ class Scripted:
     selfcheck: ClassVar[Traversable]
 
     def __init__(self, selfcheck: Path, answer: Callable[[Case], Reading] = answer) -> None:
-        type(self).selfcheck = selfcheck
+        object.__setattr__(self, "selfcheck", selfcheck)
         self.answer = answer
         self.replayed: list[str] = []
         self.installed: list[tuple[str, frozenset[Layer]]] = []
@@ -85,6 +85,8 @@ class Scripted:
         return self.info
 
     def inspect(self, replay: ReplaySettings, using: Sequence[Case]) -> tuple[list[Problem], list[Note]]:
+        if not using:
+            return list(self.problems), []
         return list(self.problems), [Note(str(using[0].file), f"{len(using)} cases") for _ in self.notes]
 
     def configured_mode(self, replay: ReplaySettings) -> str:
