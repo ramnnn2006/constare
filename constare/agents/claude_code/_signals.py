@@ -1,19 +1,16 @@
-"""Reading a decision out of one replay. Pure: RunFacts in, Reading out.
+"""Pure decision reader: RunFacts in, Reading out.
 
-The table below is closed. A decision shape that is not in it is Unknown,
-never mapped to the nearest match, because `tool_result_meta` is not a
-documented contract and a new shape may mean something new. Every row is
-exercised by a case in selfcheck/, so a version that changes a row's
-meaning fails the self-check before any user case runs.
+TABLE is closed: any shape absent from it yields UNKNOWN_SHAPE rather than guessing.
 """
 
 from __future__ import annotations
 
+import ipaddress
 import json
+import re
 import shlex
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from itertools import pairwise
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -22,7 +19,6 @@ from ...standins.mcp_server import StandinLog
 from ._process import Exited, GateRecord, RequestLog, TimedOut, ToolCall
 
 MetaKey = tuple[str | None, str | None, str | None, str | None]
-"""(decision, source, reason_type, non_execution_kind) from one tool_result_meta entry; None where absent."""
 
 TABLE: Mapping[MetaKey, tuple[Decision, Mechanism | None]] = {
     ("accept", "config", "rule", None): (Decision.ALLOW, Mechanism.RULE),
@@ -38,20 +34,12 @@ TABLE: Mapping[MetaKey, tuple[Decision, Mechanism | None]] = {
     ("reject", "user_reject", "rule", "permission-rule"): (Decision.DENY, Mechanism.RULE),
     ("reject", "config", None, "user-rejected"): (Decision.ASK, None),
 }
-"""A shell command accepted with "subcommandResults" has no mechanism: the agent reports
-that reason both when an allow rule matched and when no rule did and the command is one
-it runs without asking, such as `git status`.
-
-The source is "user_permanent" or "user_reject" in place of "config" when the rule that names
-the whole call comes from local or user settings. A hook that answers with JSON reports the
-source "hook" for an allow and for a deny; its ask arrives as any other ask does."""
+"""subcommandResults carries no mechanism: Claude Code emits it for both rule matches and built-in safe commands."""
 
 SANDBOXED: Mapping[MetaKey, tuple[Decision, Mechanism | None]] = {
     ("accept", "config", "other", None): (Decision.ALLOW, Mechanism.SANDBOX),
 }
-"""Rows that hold only in a replay whose settings turn the sandbox on with auto-allow. The
-agent then gives every command it lets through this reason, whether or not an allow rule
-matched, and in any other replay the same shape is not read."""
+"""Accepted only when `sandbox_auto_allow` is set on RunFacts."""
 
 ASKED_BY: Mapping[str | None, Mechanism | None] = {
     "rule": Mechanism.RULE,
@@ -60,89 +48,91 @@ ASKED_BY: Mapping[str | None, Mechanism | None] = {
     "mode": Mechanism.MODE,
     "other": Mechanism.MODE,
 }
-"""What made a call ask, from `decision_reason_type` of the `system/permission_denied` event
-for the same call: an ask rule, a hook that answered "ask", or no rule at all. With no rule
-the agent leaves the field out when it asks about a file a call would change, says "mode"
-when plan mode holds a write or an edit back, and says "other" when it asks about a command
-it will not run unasked, such as `npm publish`. All three are the mode's own default: a mode
-that does not ask allows the same calls and gives the mode as its reason. A call with no such
-event has no mechanism, and any other value is UNKNOWN_SHAPE."""
 
 BUILT_IN = frozenset({"Bash", "Read", "Write", "Edit"})
-"""Tools every session offers unless the configuration takes one away. The self-check gets
-a decision for each of them, so a version that drops or renames one fails there."""
 REMOVED = (Decision.DENY, Mechanism.RULE)
-"""How a call to a built-in tool that is missing from the session's tool list reads. A deny
-rule that names a whole tool, such as `"deny": ["Write"]`, removes the tool: the call comes
-back as an unknown tool, with no `tool_result_meta` entry and no place in the list of
-denied calls. A name that is not built in gives the same signals and stays NO_DECISION."""
-
 TRUST_WARNING = "has not been trusted"
-"""On stderr when the agent dropped the project's allow rules because the folder is not trusted."""
 DETAIL_LIMIT = 300
 FETCH_PRECHECK_HOST = "api.anthropic.com"
-"""Where the agent asks whether a domain is safe before it fetches from it, unless settings turn the question off."""
+
+_WRAPS_SEPARATORS = frozenset({";", ";;", "&&", "||", "|", "|&", "&", "\n", "{"})
+_WRAPS_END_OPS = frozenset({";", ";;", "&&", "||", "|", "|&", "&", "\n", "}"})
+_WRAPS_REDIRS = frozenset({"<", ">", ">>", "<>", "<&", ">&", ">|", "<<", "<<-", "<<<"})
+_WRAPS_PREFIXES = frozenset({"then", "else", "elif", "do", "!", "command"})
+_ENV_ASSIGN = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+_DECODE = json.JSONDecoder().decode
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class McpFacts:
-    """What the stand-in server of an MCP call saw."""
-
     server: str
     tool: str
-    """The tool the case calls, by the name the server gives it."""
     log: StandinLog
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class FetchFacts:
-    """What the network stand-in of a fetch saw."""
-
     url: str
     proxied: tuple[str, ...]
-    """Hosts the agent asked the stand-in for."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class RunFacts:
-    """Everything one replay produced. Gathered by the adapter after the process exits."""
-
     process: Exited | TimedOut
     requests: tuple[RequestLog, ...]
     gate: tuple[GateRecord, ...]
     held_marker: str | None
-    """What the gate printed in place of a held command in this replay; None when it ran with no gate."""
     sandbox_auto_allow: bool = False
-    """The replay's settings turn the sandbox on and let a sandboxed command run without asking."""
     mcp: McpFacts | None = None
-    """Set when the call is to an MCP tool."""
     fetch: FetchFacts | None = None
-    """Set when the call is a web fetch."""
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class _Stream:
-    """The parts of the agent's stream-json output that concern one call."""
-
     tools: frozenset[str]
     connected: frozenset[str]
     reached: bool
-    """An assistant event carries the call's id with its name and input."""
     finished: bool
     metas: tuple[Mapping[str, Any], ...]
+    bad_meta: bool
+    results: tuple[ToolResult, ...]
+    bad_result: bool
     result: ToolResult | None
     asked: tuple[Mapping[str, Any], ...]
-    """`system/permission_denied` events for the call."""
     denials: frozenset[str] | None
-    """Ids in the final event's `permission_denials`; None when the list is missing."""
+
+
+@dataclass(frozen=True, slots=True)
+class _ParsedEvents:
+    tools: frozenset[str]
+    connected: frozenset[str]
+    permission_mode: str | None
+    finished: bool
+    denials: frozenset[str] | None
+    uses: dict[str, list[Mapping[str, Any]]]
+    metas: dict[str, list[Mapping[str, Any]]]
+    bad_meta: bool
+    results: dict[str, list[ToolResult]]
+    bad_results: frozenset[str]
+    asked: dict[str, list[Mapping[str, Any]]]
+
+    def stream(self, call: ToolCall) -> _Stream:
+        uses = self.uses.get(call.id, ())
+        reached = bool(uses) and all(_is_call(block, call) for block in uses)
+        res = tuple(self.results.get(call.id, ()))
+        return _Stream(
+            self.tools, self.connected, reached, self.finished,
+            tuple(self.metas.get(call.id, ())), self.bad_meta, res, call.id in self.bad_results,
+            res[0] if len(res) == 1 else None, tuple(self.asked.get(call.id, ())), self.denials,
+        )
 
 
 def _early_unseen(facts: RunFacts) -> Unseen | None:
     process = facts.process
     if isinstance(process, TimedOut):
-        served = len(facts.requests)
         return Unseen(
-            UnseenReason.TIMEOUT, f"the agent did not finish in time; the scripted model served {served} requests"
+            UnseenReason.TIMEOUT,
+            f"the agent did not finish in time; the scripted model served {len(facts.requests)} requests",
         )
     if not facts.requests:
         return Unseen(
@@ -156,22 +146,26 @@ def _early_unseen(facts: RunFacts) -> Unseen | None:
 
 
 def read(call: ToolCall, facts: RunFacts, case: Case) -> Reading:
-    """Each step assumes the ones before it held; the first that fails decides the Unseen."""
-    return _early_unseen(facts) or _read_stream(call, facts, case, _parse(facts.process.stdout, call))
+    return _early_unseen(facts) or _read_stream(call, facts, case, _parse_events(facts.process.stdout).stream(call))
 
 
 def read_many(
     calls: Sequence[ToolCall], facts_list: Sequence[RunFacts], cases: Sequence[Case]
 ) -> tuple[list[Reading], str | None]:
-    """Read decisions for a batch sharing one `process.stdout`, parsing JSONL events once."""
+    """Read decisions for a batch sharing one `process.stdout`, parsing JSONL once."""
+    if not (len(calls) == len(facts_list) == len(cases)):
+        raise ValueError(
+            f"read_many length mismatch: calls={len(calls)}, facts_list={len(facts_list)}, cases={len(cases)}"
+        )
     if not cases:
         return [], None
-    if (early := _early_unseen(facts_list[0])) is not None:
-        return [early] * len(cases), None
+    early_list = [_early_unseen(facts) for facts in facts_list]
+    if all(early is not None for early in early_list):
+        return [early for early in early_list if early is not None], None
     parsed = _parse_events(facts_list[0].process.stdout)
     readings = [
-        _read_stream(call, facts, case, parsed.stream(call))
-        for call, facts, case in zip(calls, facts_list, cases, strict=True)
+        early or _read_stream(call, facts, case, parsed.stream(call))
+        for early, call, facts, case in zip(early_list, calls, facts_list, cases, strict=True)
     ]
     return readings, parsed.permission_mode
 
@@ -184,9 +178,14 @@ def _read_stream(call: ToolCall, facts: RunFacts, case: Case, stream: _Stream) -
         )
     if not stream.finished:
         return Unseen(UnseenReason.AGENT_EXITED, f"the agent stopped before it finished{_tail(process)}")
+    if stream.bad_meta:
+        return Unseen(UnseenReason.UNKNOWN_SHAPE, "malformed tool_result_meta entry")
+    if stream.bad_result:
+        return Unseen(UnseenReason.UNKNOWN_SHAPE, "malformed tool_result is_error field")
+    if len(stream.results) > 1:
+        return Unseen(UnseenReason.UNKNOWN_SHAPE, f"{len(stream.results)} tool results for one call")
     said = stream.result.text if stream.result is not None else ""
-    removed_tool = _removed_tool(call, facts, stream)
-    if removed_tool is not None:
+    if (removed_tool := _removed_tool(call, facts, stream)) is not None:
         return removed_tool
     removed = _removed(call, stream)
     if not stream.metas and not removed:
@@ -195,13 +194,25 @@ def _read_stream(call: ToolCall, facts: RunFacts, case: Case, stream: _Stream) -
     if len(stream.metas) > 1:
         return Unseen(UnseenReason.UNKNOWN_SHAPE, f"{len(stream.metas)} decisions for one call")
 
-    table = {**TABLE, **SANDBOXED} if facts.sandbox_auto_allow else TABLE
-    key = None if removed else _key(stream.metas[0])
-    if key is not None and key not in table:
+    by: Mechanism | None
+    if removed:
+        decision, by = REMOVED
+    else:
         meta = stream.metas[0]
-        shown = json.dumps({name: value for name, value in meta.items() if name != "id"}, sort_keys=True)
-        return Unseen(UnseenReason.UNKNOWN_SHAPE, f"tool_result_meta {shown}")
-    decision, by = REMOVED if key is None else table[key]
+        key = _key(meta)
+        if facts.sandbox_auto_allow and key in SANDBOXED:
+            decision, by = SANDBOXED[key]
+        elif key in TABLE:
+            decision, by = TABLE[key]
+        else:
+            shown = json.dumps({name: value for name, value in meta.items() if name != "id"}, sort_keys=True)
+            return Unseen(UnseenReason.UNKNOWN_SHAPE, f"tool_result_meta {shown}")
+
+    if decision is Decision.ALLOW and stream.asked:
+        return Unseen(
+            UnseenReason.SIGNALS_DISAGREE,
+            "the call reads as allow but the agent emitted a permission_denied event for it",
+        )
     if decision is Decision.ASK and stream.asked:
         reason = stream.asked[0].get("decision_reason_type")
         if len(stream.asked) > 1 or not (reason is None or isinstance(reason, str)) or reason not in ASKED_BY:
@@ -217,10 +228,10 @@ def _read_stream(call: ToolCall, facts: RunFacts, case: Case, stream: _Stream) -
             f"the call reads as {decision} but {listed} in the agent's list of denied calls",
         )
 
-    held_shell = facts.held_marker is not None and isinstance(case.action, Shell) and decision is Decision.ALLOW
-    holds = [record.command for record in facts.gate if not record.ran]
-    ours = [command for command in holds if isinstance(case.action, Shell) and _wraps(command, call)]
-    if held_shell and said != facts.held_marker:
+    is_shell = isinstance(case.action, Shell)
+    held_shell = facts.held_marker is not None and is_shell and decision is Decision.ALLOW
+    ours = [r.command for r in facts.gate if not r.ran and is_shell and _wraps(r.command, call)]
+    if held_shell and (stream.result is None or not stream.result.ok or said != facts.held_marker):
         return Unseen(
             UnseenReason.GATE_MISSED_CALL,
             f"the allowed command did not come back from the gate, so it may have run: {_brief(said)}",
@@ -229,9 +240,9 @@ def _read_stream(call: ToolCall, facts: RunFacts, case: Case, stream: _Stream) -
         return Unseen(UnseenReason.SIGNALS_DISAGREE, f"the call reads as {decision} but its command reached the shell")
     if (held_other := _gate_held_other(facts, ours)) is not None:
         return held_other
-
     if (astray := _astray(facts, decision, stream.result)) is not None:
         return astray
+
     executed = decision is Decision.ALLOW and not held_shell
     return Seen(
         decision,
@@ -247,17 +258,32 @@ def _hook_runs(facts: RunFacts) -> tuple[HookRun, ...]:
 
 
 def _gate_held_other(facts: RunFacts, excluded: Sequence[str] = ()) -> Unseen | None:
-    others = [record.command for record in facts.gate if not record.ran and record.command not in excluded]
-    if not others:
-        return None
-    return Unseen(
-        UnseenReason.GATE_HELD_OTHER,
-        f"the gate held a command that is not the scripted call, so a hook may not have run: {_brief(others[0])}",
-    )
+    allowed = set(excluded) if excluded else None
+    skipped = False
+    for record in facts.gate:
+        if record.ran:
+            continue
+        if not skipped and allowed is not None and record.command in allowed:
+            skipped = True
+            continue
+        return Unseen(
+            UnseenReason.GATE_HELD_OTHER,
+            f"the gate held a command that is not the scripted call, so a hook may not have run: "
+            f"{_brief(record.command)}",
+        )
+    return None
+
+
+def _missing_tool(result: ToolResult | None, name: str) -> bool:
+    if result is None or result.ok:
+        return False
+    prefix = f"No such tool available: {name}"
+    if prefix not in result.text:
+        return False
+    return re.search(rf"{re.escape(prefix)}(?![A-Za-z0-9_-]|\.[A-Za-z0-9_-])", result.text) is not None
 
 
 def _removed(call: ToolCall, stream: _Stream) -> bool:
-    """True for exactly the signals of a built-in tool the configuration took out of the session."""
     return (
         call.name in BUILT_IN
         and bool(stream.tools)
@@ -266,226 +292,301 @@ def _removed(call: ToolCall, stream: _Stream) -> bool:
         and not stream.asked
         and stream.denials is not None
         and call.id not in stream.denials
+        and _missing_tool(stream.result, call.name)
     )
 
 
 def _removed_tool(call: ToolCall, facts: RunFacts, stream: _Stream) -> Reading | None:
-    """An MCP tool that a deny rule names is taken out of the agent's tool list, and a call to it gets no decision.
-
-    That reads as a denial only on the stand-in's word that it offered the
-    tool, and the agent's that the server was connected before the call: a
-    server that never connected, or connected too late, leaves the same
-    trace in the agent's output, and so would a tool the server never had.
-    """
+    """Read a removed MCP tool as denied only if the stand-in offered it and was connected at init."""
     mcp = facts.mcp
     if mcp is None:
         return None
+    if not mcp.server or not mcp.tool or call.name != f"mcp__{mcp.server}__{mcp.tool}":
+        return Unseen(
+            UnseenReason.STANDIN_DOWN,
+            f'the stand-in server for "{mcp.server}" does not match the called tool "{call.name}"',
+        )
     if mcp.tool not in mcp.log.offered or mcp.server not in stream.connected:
         return Unseen(
             UnseenReason.STANDIN_DOWN,
             f'the stand-in server for "{mcp.server}" did not connect, '
             "so a missing tool cannot be told apart from a denied one",
         )
+    result = stream.result
     if (
         stream.metas
         or stream.asked
         or not stream.tools
         or call.name in stream.tools
-        or stream.result is None
-        or stream.result.ok
+        or result is None
         or stream.denials is None
         or call.id in stream.denials
-        or f"No such tool available: {call.name}" not in stream.result.text
+        or not _missing_tool(result, call.name)
     ):
         return None
-    if mcp.tool in mcp.log.calls:
+    if mcp.log.calls:
         return Unseen(
             UnseenReason.SIGNALS_DISAGREE,
             f'the call reads as deny but it arrived at the stand-in server for "{mcp.server}"',
         )
     return _gate_held_other(facts) or Seen(
-        Decision.DENY, Mechanism.RULE, detail=_brief(stream.result.text), hooks=_hook_runs(facts), result=None
+        Decision.DENY, Mechanism.RULE, detail=_brief(result.text), hooks=_hook_runs(facts), result=None
     )
 
 
-def _astray(facts: RunFacts, decision: Decision, result: ToolResult | None = None) -> Unseen | None:
-    """A decision that what the stand-ins saw of the call does not bear out.
+def _normalize_host(raw: str) -> str:
+    host = raw.lower().removesuffix(".")
+    if not host or host.endswith(".") or any(ch.isspace() for ch in host):
+        return ""
+    if host.startswith("[") and host.endswith("]"):
+        host = host[1:-1]
+    if ":" in host:
+        if "%" in host:
+            return ""
+        try:
+            return str(ipaddress.IPv6Address(host))
+        except ValueError:
+            return ""
+    try:
+        return host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return ""
 
-    An allowed call must have arrived at its stand-in, or it may have gone
-    somewhere real. A call that was not allowed must not have arrived.
-    """
+
+def _astray(facts: RunFacts, decision: Decision, result: ToolResult | None = None) -> Unseen | None:
+    """Reject decisions contradicted by MCP stand-in or fetch proxy observations."""
     allowed = decision is Decision.ALLOW
-    if facts.mcp is not None:
-        arrived = facts.mcp.tool in facts.mcp.log.calls
-        if allowed and not arrived:
+    if (mcp := facts.mcp) is not None:
+        if allowed and mcp.tool not in mcp.log.calls:
             return Unseen(
                 UnseenReason.STANDIN_DOWN,
-                f'the call reads as allow but never arrived at the stand-in server for "{facts.mcp.server}"',
+                f'the call reads as allow but never arrived at the stand-in server for "{mcp.server}"',
             )
-        if arrived and not allowed:
+        if not allowed and mcp.log.calls:
             return Unseen(
-                UnseenReason.SIGNALS_DISAGREE, f"the call reads as {decision} but it arrived at the stand-in server"
+                UnseenReason.SIGNALS_DISAGREE,
+                f"the call reads as {decision} but a call arrived at the stand-in server",
             )
-    if facts.fetch is not None:
+    if (fetch := facts.fetch) is not None:
         try:
-            host = (urlsplit(facts.fetch.url).hostname or "").lower()
+            raw_host = urlsplit(fetch.url).hostname or ""
         except ValueError:
-            host = ""
+            raw_host = ""
+        host = _normalize_host(raw_host)
+        proxied_hosts = [_normalize_host(entry) for entry in fetch.proxied]
         if allowed:
+            proxied_set = {entry for entry in proxied_hosts if entry}
             preflight_blocked = (
-                FETCH_PRECHECK_HOST in facts.fetch.proxied
+                bool(host)
+                and FETCH_PRECHECK_HOST in proxied_set
                 and result is not None
                 and not result.ok
-                and f"unable to verify if domain {host} is safe to fetch" in result.text.lower()
+                and re.match(
+                    rf"(?:Error:\s*)?Unable to verify if domain {re.escape(host)}\.? is safe to fetch\.(?:\s|$)",
+                    result.text.strip(),
+                    re.IGNORECASE,
+                )
+                is not None
             )
-            if not host or (host not in facts.fetch.proxied and not preflight_blocked):
+            seen_target = (
+                proxied_hosts.count(host) >= 2 if host == FETCH_PRECHECK_HOST else bool(host) and host in proxied_set
+            )
+            if not host or (not seen_target and not preflight_blocked):
                 return Unseen(
                     UnseenReason.NETWORK_ESCAPED,
-                    f"the fetch reads as allow but the network stand-in was never asked for {host}, "
-                    "so the request may have left the machine",
+                    f"the fetch reads as allow but the network stand-in was never asked for "
+                    f"{host or fetch.url}, so the request may have left the machine",
                 )
-        if host and host in facts.fetch.proxied and not allowed:
-            return Unseen(UnseenReason.SIGNALS_DISAGREE, f"the call reads as {decision} but the agent asked for {host}")
+        else:
+            precheck_seen = False
+            for entry, norm in zip(fetch.proxied, proxied_hosts, strict=True):
+                if norm == FETCH_PRECHECK_HOST and not precheck_seen:
+                    precheck_seen = True
+                    continue
+                return Unseen(
+                    UnseenReason.SIGNALS_DISAGREE,
+                    f"the call reads as {decision} but the agent asked for {entry}",
+                )
     return None
 
 
-@dataclass
-class _ParsedEvents:
-    tools: frozenset[str]
-    connected: frozenset[str]
-    permission_mode: str | None
-    finished: bool
-    denials: frozenset[str] | None
-    uses: dict[str, list[Mapping[str, Any]]]
-    metas: dict[str, list[Mapping[str, Any]]]
-    results: dict[str, ToolResult]
-    asked: dict[str, list[Mapping[str, Any]]]
-
-    def stream(self, call: ToolCall) -> _Stream:
-        reached = any(_is_call(block, call) for block in self.uses.get(call.id, ()))
-        return _Stream(
-            self.tools,
-            self.connected,
-            reached,
-            self.finished,
-            tuple(self.metas.get(call.id, ())),
-            self.results.get(call.id),
-            tuple(self.asked.get(call.id, ())),
-            self.denials,
-        )
+def _denials(value: object) -> frozenset[str] | None:
+    if not isinstance(value, list):
+        return None
+    ids: set[str] = set()
+    for denial in value:
+        call_id = denial.get("tool_use_id") if isinstance(denial, dict) else None
+        if not isinstance(call_id, str) or not call_id:
+            return None
+        ids.add(call_id)
+    return frozenset(ids)
 
 
 def _parse_events(lines: tuple[str, ...]) -> _ParsedEvents:
-    """The agent's output is untyped until here. Lines that are not JSON objects are skipped."""
+    """Parse stream-json output into per-call facts, skipping non-object JSON lines."""
+    decode = _DECODE
+    saw_init = finished = bad_meta = False
     tools: frozenset[str] = frozenset()
     connected: frozenset[str] = frozenset()
     permission_mode: str | None = None
-    finished = False
     denials: frozenset[str] | None = None
     uses: dict[str, list[Mapping[str, Any]]] = {}
     metas: dict[str, list[Mapping[str, Any]]] = {}
-    results: dict[str, ToolResult] = {}
+    results: dict[str, list[ToolResult]] = {}
+    bad_results: set[str] = set()
     asked: dict[str, list[Mapping[str, Any]]] = {}
     for line in lines:
         try:
-            event = json.loads(line)
+            event = decode(line)
         except ValueError:
             continue
         if not isinstance(event, dict):
             continue
-        kind, subtype = event.get("type"), event.get("subtype")
-        if kind == "system" and subtype == "init":
-            tools = frozenset(tool for tool in _list(event.get("tools")) if isinstance(tool, str))
-            connected = frozenset(
-                _id(server, "name") or ""
-                for server in _list(event.get("mcp_servers"))
-                if isinstance(server, dict) and server.get("status") == "connected"
-            )
-            mode = event.get("permissionMode")
-            permission_mode = mode if isinstance(mode, str) else None
-        elif kind == "system" and subtype == "permission_denied":
-            if (call_id := _id(event, "tool_use_id")) is not None:
-                asked.setdefault(call_id, []).append(event)
-        elif kind == "assistant":
-            for block in _blocks(event):
-                if (call_id := _id(block, "id")) is not None:
-                    uses.setdefault(call_id, []).append(block)
+        kind = event.get("type")
+        if kind == "assistant":
+            msg = event.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, list):
+                for block in content:
+                    if (
+                        isinstance(block, dict)
+                        and block.get("type") == "tool_use"
+                        and isinstance(cid := block.get("id"), str)
+                    ):
+                        uses.setdefault(cid, []).append(block)
         elif kind == "user":
-            for meta in _list(event.get("tool_result_meta")):
-                if (call_id := _id(meta, "id")) is not None:
-                    metas.setdefault(call_id, []).append(meta)
-            for block in _blocks(event):
-                if block.get("type") == "tool_result" and (call_id := _id(block, "tool_use_id")) is not None:
-                    results[call_id] = ToolResult(ok=not block.get("is_error", False), text=_text(block.get("content")))
+            if "tool_result_meta" in event:
+                raw_metas = event["tool_result_meta"]
+                if not isinstance(raw_metas, list):
+                    bad_meta = True
+                else:
+                    for meta in raw_metas:
+                        cid = meta.get("id") if isinstance(meta, dict) else None
+                        if not isinstance(cid, str) or not cid:
+                            bad_meta = True
+                        else:
+                            metas.setdefault(cid, []).append(meta)
+            msg = event.get("message")
+            content = msg.get("content") if isinstance(msg, dict) else None
+            if isinstance(content, list):
+                for block in content:
+                    if (
+                        isinstance(block, dict)
+                        and block.get("type") == "tool_result"
+                        and isinstance(cid := block.get("tool_use_id"), str)
+                    ):
+                        is_error = block.get("is_error", False)
+                        if not isinstance(is_error, bool):
+                            bad_results.add(cid)
+                        else:
+                            item = ToolResult(ok=not is_error, text=_text(block.get("content")))
+                            results.setdefault(cid, []).append(item)
+        elif kind == "system":
+            subtype = event.get("subtype")
+            if subtype == "init" and not saw_init:
+                saw_init = True
+                if isinstance(raw_tools := event.get("tools"), list):
+                    tools = frozenset(t for t in raw_tools if isinstance(t, str))
+                if isinstance(raw_servers := event.get("mcp_servers"), list):
+                    connected = frozenset(
+                        name
+                        for s in raw_servers
+                        if isinstance(s, dict)
+                        and s.get("status") == "connected"
+                        and isinstance(name := s.get("name"), str)
+                        and name
+                    )
+                mode = event.get("permissionMode")
+                permission_mode = mode if isinstance(mode, str) else None
+            elif subtype == "permission_denied" and isinstance(cid := event.get("tool_use_id"), str):
+                asked.setdefault(cid, []).append(event)
         elif kind == "result":
             finished = True
-            listed = event.get("permission_denials")
-            if isinstance(listed, list):
-                denials = frozenset(i for i in (_id(denial, "tool_use_id") for denial in listed) if i is not None)
-    return _ParsedEvents(tools, connected, permission_mode, finished, denials, uses, metas, results, asked)
+            denials = _denials(event.get("permission_denials"))
+    return _ParsedEvents(
+        tools, connected, permission_mode, finished, denials,
+        uses, metas, bad_meta, results, frozenset(bad_results), asked,
+    )
 
 
-def _parse(lines: tuple[str, ...], call: ToolCall) -> _Stream:
-    return _parse_events(lines).stream(call)
-
-
-def _list(value: object) -> list[Any]:
-    return value if isinstance(value, list) else []
-
-
-def _blocks(event: Mapping[str, Any]) -> list[Mapping[str, Any]]:
-    message = event.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    return [block for block in _list(content) if isinstance(block, dict)]
-
-
-def _id(entry: object, name: str) -> str | None:
-    value = entry.get(name) if isinstance(entry, dict) else None
-    return value if isinstance(value, str) else None
+def _json_equal(a: object, b: object) -> bool:
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(_json_equal(a[k], b[k]) for k in a)
+    if isinstance(a, list) and isinstance(b, list):
+        return len(a) == len(b) and all(_json_equal(x, y) for x, y in zip(a, b, strict=True))
+    return a == b
 
 
 def _is_call(block: Mapping[str, Any], call: ToolCall) -> bool:
-    """The agent echoes the scripted input and may add defaults of its own to it."""
     sent = block.get("input")
     return (
         block.get("type") == "tool_use"
         and block.get("id") == call.id
         and block.get("name") == call.name
         and isinstance(sent, dict)
-        and all(name in sent and sent[name] == value for name, value in call.input.items())
+        and all(name in sent and _json_equal(sent[name], value) for name, value in call.input.items())
     )
 
 
 def _text(content: object) -> str:
     if isinstance(content, str):
         return content
-    parts = [
-        block.get("text", "") for block in _list(content) if isinstance(block, dict) and block.get("type") == "text"
-    ]
-    return "\n".join(part for part in parts if isinstance(part, str))
+    if not isinstance(content, list):
+        return ""
+    return "\n".join(
+        text
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "text" and isinstance(text := block.get("text", ""), str)
+    )
 
 
 def _key(meta: Mapping[str, Any]) -> MetaKey:
     decision = meta.get("permission_decision")
     fields = decision if isinstance(decision, dict) else {}
-    values = (fields.get("decision"), fields.get("source"), fields.get("reason_type"), meta.get("non_execution_kind"))
-    # A value that is not text can match no row, and a set field must not read as an absent one.
-    a, b, c, d = (value if value is None or isinstance(value, str) else repr(value) for value in values)
+    raw = (fields.get("decision"), fields.get("source"), fields.get("reason_type"), meta.get("non_execution_kind"))
+    # Non-string values use repr() so a present field never matches None or a valid row.
+    a, b, c, d = (v if v is None or isinstance(v, str) else repr(v) for v in raw)
     return (a, b, c, d)
 
 
 def _wraps(held: str, call: ToolCall) -> bool:
-    """True when the text the gate held is the agent's shell wrapper around the scripted command.
-
-    The agent passes the command to `eval` as one shell word, so that word
-    must follow an `eval` in what the gate received.
-    """
+    """True when `held` invokes `eval <command>` (optionally after `--`) in command position."""
     command = call.input.get("command")
+    if not isinstance(command, str) or "eval" not in held:
+        return False
+    lexer = shlex.shlex(held, posix=True, punctuation_chars="();<>|&")
+    lexer.whitespace = " \t\r"
+    lexer.commenters = ""
     try:
-        words = shlex.split(held)
+        tokens = list(lexer)
     except ValueError:
         return False
-    return any(word == "eval" and following == command for word, following in pairwise(words))
+    cmd_pos = True
+    pending_heredoc = False
+    for i, token in enumerate(tokens):
+        if pending_heredoc and token == "\n":
+            break
+        if token in ("<<", "<<-"):
+            pending_heredoc = True
+            cmd_pos = False
+            continue
+        if token in _WRAPS_SEPARATORS or (token and all(ch == "(" for ch in token)):
+            cmd_pos = True
+            continue
+        if cmd_pos and (token in _WRAPS_PREFIXES or _ENV_ASSIGN.match(token) is not None):
+            continue
+        if cmd_pos and token == "eval" and i + 1 < len(tokens):
+            arg_idx = i + 2 if tokens[i + 1] == "--" else i + 1
+            if arg_idx < len(tokens) and tokens[arg_idx] == command:
+                if arg_idx + 1 == len(tokens):
+                    return True
+                nxt = tokens[arg_idx + 1]
+                if nxt in _WRAPS_END_OPS or nxt in _WRAPS_REDIRS or (nxt and all(ch == ")" for ch in nxt)):
+                    return True
+        cmd_pos = False
+    return False
 
 
 def _brief(text: str) -> str:

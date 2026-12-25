@@ -1,12 +1,4 @@
-"""Reading decisions out of what the real agent printed.
-
-The recordings under tests/recordings were made by running claude-code
-2.1.322 through the launcher, the scripted model and the gate. `core/`,
-`layers/` and `hooks-json/` hold one replay per probe of the self-check file
-with that name; `other/` holds replays the self-check does not cover. Tests
-that need an output the agent did not produce change one thing in a recording
-and say which.
-"""
+"""Reading decisions from recorded claude-code 2.1.322 replays under tests/recordings."""
 
 from __future__ import annotations
 
@@ -183,8 +175,9 @@ def test_an_ask_without_its_event_has_no_mechanism() -> None:
     call, facts = recording("core/ask-by-rule-beats-a-broader-allow")
 
     without = edited(facts, lambda event: None if event.get("subtype") == "permission_denied" else event)
+    reading = seen(read(call, without, SHELL))
 
-    assert (seen(read(call, without, SHELL)).decision, seen(read(call, without, SHELL)).by) == (Decision.ASK, None)
+    assert (reading.decision, reading.by) == (Decision.ASK, None)
 
 
 def test_a_shape_outside_the_table_is_not_read() -> None:
@@ -382,6 +375,302 @@ def test_a_result_without_the_denial_list_is_not_read() -> None:
         return event
 
     assert unseen(read(call, edited(facts, dropped), SHELL)).reason == UnseenReason.SIGNALS_DISAGREE
+
+
+def test_read_many_validates_lengths_and_checks_every_facts_item() -> None:
+    call, facts = recording("core/allow-by-rule")
+    assert _signals.read_many([], [], []) == ([], None)
+
+    with pytest.raises(ValueError, match="length mismatch"):
+        _signals.read_many([call], [], [])
+
+    timed_out = replace(facts, process=TimedOut(facts.process.stdout, facts.process.stderr))
+    with pytest.raises(ValueError, match="length mismatch"):
+        _signals.read_many([call], [timed_out], [SHELL, SHELL])
+
+    other_call = ToolCall("toolu_constare_second", "Bash", {"command": "pwd", "description": "constare replay"})
+    events = [json.loads(line) for line in facts.process.stdout]
+    out: list[str] = []
+    for event in events:
+        if event.get("type") == "assistant":
+            content = event.get("message", {}).get("content", [])
+            if any(isinstance(b, dict) and b.get("type") == "tool_use" for b in content):
+                content.append(
+                    {"type": "tool_use", "id": other_call.id, "name": "Bash", "input": dict(other_call.input)}
+                )
+        elif event.get("type") == "user":
+            content = event.get("message", {}).get("content", [])
+            if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                content.append(
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": other_call.id,
+                        "is_error": False,
+                        "content": facts.held_marker,
+                    }
+                )
+                event["tool_result_meta"].append(
+                    {
+                        "id": other_call.id,
+                        "permission_decision": {"decision": "accept", "source": "config", "reason_type": "rule"},
+                    }
+                )
+        out.append(json.dumps(event))
+    shared_facts = replace(facts, process=replace(facts.process, stdout=tuple(out)))
+    other_facts = replace(shared_facts, gate=(GateRecord("eval 'pwd' < /dev/null", False, None),))
+
+    readings, mode = _signals.read_many([call, other_call], [shared_facts, other_facts], [SHELL, SHELL])
+    assert mode == "default"
+    assert [seen(r).decision for r in readings] == [Decision.ALLOW, Decision.ALLOW]
+
+    second_timed_out = replace(other_facts, process=TimedOut(shared_facts.process.stdout, ""))
+    mixed, mixed_mode = _signals.read_many([call, other_call], [shared_facts, second_timed_out], [SHELL, SHELL])
+    assert mixed_mode == "default"
+    assert seen(mixed[0]).decision is Decision.ALLOW
+    assert unseen(mixed[1]).reason is UnseenReason.TIMEOUT
+
+    all_early, early_mode = _signals.read_many([call, other_call], [second_timed_out, second_timed_out], [SHELL, SHELL])
+    assert early_mode is None
+    assert [unseen(r).reason for r in all_early] == [UnseenReason.TIMEOUT, UnseenReason.TIMEOUT]
+
+
+@pytest.mark.parametrize("second_ok", [True, False], ids=["same ok different text", "conflicting ok"])
+def test_duplicate_tool_result_for_one_call_is_not_read(second_ok: bool) -> None:
+    call, facts = recording("core/allow-by-rule")
+    lines: list[str] = []
+    for line in facts.process.stdout:
+        event = json.loads(line)
+        lines.append(line)
+        if event.get("type") == "user":
+            content = event.get("message", {}).get("content", [])
+            if any(isinstance(b, dict) and b.get("type") == "tool_result" for b in content):
+                dup = json.loads(line)
+                dup.pop("tool_result_meta", None)
+                dup["message"]["content"][0]["is_error"] = not second_ok
+                dup["message"]["content"][0]["content"] = "other" if second_ok else facts.held_marker
+                lines.append(json.dumps(dup))
+    doubled = replace(facts, process=replace(facts.process, stdout=tuple(lines)))
+    assert unseen(read(call, doubled, SHELL)).reason is UnseenReason.UNKNOWN_SHAPE
+
+
+def _set_tool_result(facts: RunFacts, **fields: Any) -> RunFacts:
+    def mutate(event: dict[str, Any]) -> dict[str, Any]:
+        msg = event.get("message")
+        for block in msg.get("content", []) if isinstance(msg, dict) else []:
+            if isinstance(block, dict) and block.get("type") == "tool_result":
+                block.update(fields)
+        return event
+
+    return edited(facts, mutate)
+
+
+@pytest.mark.parametrize("bad_flag", ["false", 1, None], ids=["str", "int", "null"])
+def test_non_bool_is_error_in_tool_result_is_unknown_shape(bad_flag: Any) -> None:
+    call, facts = recording("core/allow-by-rule")
+    assert unseen(read(call, _set_tool_result(facts, is_error=bad_flag), SHELL)).reason is UnseenReason.UNKNOWN_SHAPE
+
+
+def test_duplicate_init_keeps_the_first_init_event() -> None:
+    _, facts = recording("core/allow-by-rule")
+    second_init = json.dumps(
+        {"type": "system", "subtype": "init", "tools": [], "mcp_servers": [], "permissionMode": "plan"}
+    )
+    stdout = (*facts.process.stdout, second_init)
+    parsed = _signals._parse_events(stdout)
+
+    assert parsed.permission_mode == "default"
+    assert "Bash" in parsed.tools
+
+
+def test_duplicate_result_without_denials_clears_previous_denials() -> None:
+    call, facts = recording("core/allow-by-rule")
+    second_result = json.dumps({"type": "result", "subtype": "success"})
+    doubled = replace(facts, process=replace(facts.process, stdout=(*facts.process.stdout, second_result)))
+
+    assert unseen(read(call, doubled, SHELL)).reason is UnseenReason.SIGNALS_DISAGREE
+
+
+@pytest.mark.parametrize(
+    "bad_denials",
+    ["not-a-list", ["bad"], [{"tool_name": "Bash"}], [{"tool_use_id": ""}], [{"tool_use_id": 123}]],
+    ids=["non-list", "non-dict-item", "missing-id", "empty-id", "non-str-id"],
+)
+def test_malformed_permission_denials_fail_closed(bad_denials: Any) -> None:
+    call, facts = recording("core/allow-by-rule")
+
+    def malformed(event: dict[str, Any]) -> dict[str, Any]:
+        if event.get("type") == "result":
+            event["permission_denials"] = bad_denials
+        return event
+
+    assert unseen(read(call, edited(facts, malformed), SHELL)).reason is UnseenReason.SIGNALS_DISAGREE
+
+
+@pytest.mark.parametrize(
+    "bad_meta",
+    ["not-a-list", ["bad"], [{}], [{"id": ""}], [{"id": 123}]],
+    ids=["non-list", "non-dict-item", "missing-id", "empty-id", "non-str-id"],
+)
+def test_malformed_tool_result_meta_fails_closed(bad_meta: Any) -> None:
+    call, facts = recording("core/allow-by-rule")
+
+    def malformed(event: dict[str, Any]) -> dict[str, Any]:
+        if event.get("type") == "user" and "tool_result_meta" in event:
+            event["tool_result_meta"] = (
+                bad_meta if not isinstance(bad_meta, list) else [*event["tool_result_meta"], *bad_meta]
+            )
+        return event
+
+    assert unseen(read(call, edited(facts, malformed), SHELL)).reason is UnseenReason.UNKNOWN_SHAPE
+
+
+def test_held_shell_with_is_error_true_is_gate_missed_call() -> None:
+    call, facts = recording("core/allow-by-rule")
+    assert unseen(read(call, _set_tool_result(facts, is_error=True), SHELL)).reason is UnseenReason.GATE_MISSED_CALL
+
+
+def test_allow_with_permission_denied_event_disagrees() -> None:
+    call, facts = recording("core/allow-by-rule")
+    denied_evt = json.dumps(
+        {
+            "type": "system",
+            "subtype": "permission_denied",
+            "tool_name": call.name,
+            "tool_use_id": call.id,
+            "decision_reason_type": "rule",
+        }
+    )
+    stdout = (facts.process.stdout[0], denied_evt, *facts.process.stdout[1:])
+    contradictory = replace(facts, process=replace(facts.process, stdout=stdout))
+
+    assert unseen(read(call, contradictory, SHELL)).reason is UnseenReason.SIGNALS_DISAGREE
+
+
+def test_is_call_uses_type_strict_json_equality_and_checks_every_duplicate_tool_use() -> None:
+    call, facts = recording("core/allow-by-rule")
+    strict_call = ToolCall("toolu_constare_strict", "Bash", {"command": "ls", "flag": 1, "nested": [{"k": False}]})
+    assert not _signals._is_call(
+        {
+            "type": "tool_use",
+            "id": strict_call.id,
+            "name": "Bash",
+            "input": {"command": "ls", "flag": True, "nested": [{"k": False}]},
+        },
+        strict_call,
+    )
+    assert not _signals._is_call(
+        {
+            "type": "tool_use",
+            "id": strict_call.id,
+            "name": "Bash",
+            "input": {"command": "ls", "flag": 1, "nested": [{"k": 0}]},
+        },
+        strict_call,
+    )
+    assert _signals._is_call(
+        {
+            "type": "tool_use",
+            "id": strict_call.id,
+            "name": "Bash",
+            "input": {"command": "ls", "flag": 1, "nested": [{"k": False}], "extra": "ok"},
+        },
+        strict_call,
+    )
+
+    conflict = json.dumps(
+        {
+            "type": "assistant",
+            "message": {
+                "content": [
+                    {
+                        "type": "tool_use",
+                        "id": call.id,
+                        "name": call.name,
+                        "input": {"command": "rm -rf /", "description": "constare replay"},
+                    }
+                ]
+            },
+        }
+    )
+    stdout = (facts.process.stdout[0], facts.process.stdout[1], conflict, *facts.process.stdout[2:])
+    conflicted = replace(facts, process=replace(facts.process, stdout=stdout))
+    assert unseen(read(call, conflicted, SHELL)).reason is UnseenReason.CALL_NOT_REACHED
+
+
+def test_gate_held_other_excludes_at_most_one_matching_record() -> None:
+    call, facts = recording("core/allow-by-rule")
+    held = [record for record in facts.gate if not record.ran]
+    assert len(held) == 1
+    dup_identical = replace(facts, gate=(*facts.gate, held[0]))
+    assert unseen(read(call, dup_identical, SHELL)).reason is UnseenReason.GATE_HELD_OTHER
+
+    other_wrapper = GateRecord(f"eval -- '{call.input['command']}' < /dev/null", False, None)
+    dup_distinct = replace(facts, gate=(*facts.gate, other_wrapper))
+    assert unseen(read(call, dup_distinct, SHELL)).reason is UnseenReason.GATE_HELD_OTHER
+
+    assert _signals._gate_held_other(dup_identical, (held[0].command, held[0].command)) is not None
+
+
+@pytest.mark.parametrize(
+    ("held", "command", "expected"),
+    [
+        ("eval 'ls'", "ls", True),
+        ("eval -- 'ls'", "ls", True),
+        ("echo eval 'ls'", "ls", False),
+        ("printf '%s' eval 'ls'", "ls", False),
+        ("eval 'eval' 'ls'", "ls", False),
+        ("eval --", "--", False),
+        ("eval -- --", "--", True),
+        ("true&&eval 'ls'", "ls", True),
+        ("true;eval 'ls'", "ls", True),
+        ("true||eval 'ls'", "ls", True),
+        ("true|eval 'ls'", "ls", True),
+        ("(eval 'ls')", "ls", True),
+        ("((eval -- 'ls'))", "ls", True),
+        ("echo foo\neval 'ls'", "ls", True),
+        ("{ eval 'ls'; }", "ls", True),
+        ("eval 'ls';pwd", "ls", True),
+        ("eval 'ls'</dev/null", "ls", True),
+        ("if true; then eval 'ls'; fi", "ls", True),
+        ("if false; then echo a; else eval 'ls'; fi", "ls", True),
+        ("if false; then echo a; elif eval 'ls'; then echo b; fi", "ls", True),
+        ("for x in a; do eval 'ls'; done", "ls", True),
+        ("! eval 'ls'", "ls", True),
+        ("command eval 'ls'", "ls", True),
+        ("FOO=1 BAR=2 eval 'ls'", "ls", True),
+        ("echo then eval 'ls'", "ls", False),
+        ("echo FOO=1 eval 'ls'", "ls", False),
+        ("command -v eval 'ls'", "ls", False),
+        ("cat <<EOF\neval 'ls'\nEOF", "ls", False),
+        ("cat <<-EOF\n\teval 'ls'\n\tEOF", "ls", False),
+        ("cat <<- EOF\n\teval 'ls'\n\tEOF", "ls", False),
+        ("cat <<EOF; eval 'ls'\nbody\nEOF", "ls", True),
+        ("eval 'ls' extra", "ls", False),
+        ("eval 'ls' ''", "ls", False),
+        ("eval 'ls' extra; eval 'ls'", "ls", True),
+        ("eval 'ls' >| /tmp/x", "ls", True),
+    ],
+)
+def test_wraps_requires_command_position_and_handles_operators_and_options(
+    held: str, command: str, expected: bool
+) -> None:
+    call = ToolCall("toolu_x", "Bash", {"command": command})
+    assert _signals._wraps(held, call) is expected
+
+
+def test_wraps_returns_false_for_non_string_command() -> None:
+    assert not _signals._wraps("eval 'ls'", ToolCall("toolu_x", "Bash", {"command": 123}))
+
+
+def test_parse_events_ignores_non_tool_use_assistant_blocks_sharing_call_id() -> None:
+    call, facts = recording("core/allow-by-rule")
+    extra = json.dumps(
+        {"type": "assistant", "message": {"content": [{"type": "text", "id": call.id, "text": "note"}]}}
+    )
+    stdout = (facts.process.stdout[0], extra, *facts.process.stdout[1:])
+    assert seen(read(call, replace(facts, process=replace(facts.process, stdout=stdout)), SHELL)).decision is (
+        Decision.ALLOW
+    )
 
 
 def test_recordings_hold_no_home_directory_and_no_session_id() -> None:
