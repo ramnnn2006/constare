@@ -1,24 +1,18 @@
-"""Case files: the only place raw case text is touched.
-
-Turns TOML into `model.Case` values or a complete list of errors. Strict on
-purpose: an unknown key, a second action, `effects` on a non-allow case or a
-path that leaves the replay is an error, because in a tester a silently
-ignored typo is a case that passes without checking anything.
-
-Pure apart from `parse_target`, `discover` and `load`, which look at files.
-"""
+"""Parse TOML case files into `model.Case` values or `CaseFileError` lists."""
 
 from __future__ import annotations
 
 import math
+import os
+import re
+import stat
 import tomllib
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from difflib import get_close_matches
-from enum import StrEnum
 from pathlib import Path, PurePosixPath
 from types import MappingProxyType
-from typing import TypeGuard, TypeVar
+from typing import TypeGuard
 from urllib.parse import urlsplit
 
 from .model import (
@@ -51,16 +45,11 @@ from .model import (
 )
 
 CASES_DIR = "constare"
-"""Default discovery root, relative to the project."""
-
 DEFAULT_LAYERS = (Layer.PROJECT,)
 DEFAULT_MODE = "default"
 DEFAULT_WRITE_CONTENT = "written by constare\n"
-
 TARGET_SEPARATOR = "::"
 PREFIXES = {prefix.rstrip("/"): root for root, prefix in ROOT_PREFIX.items() if prefix}
-"""How a path names a replay directory other than the project: `~` and `{outside}`."""
-
 ALL_ROOTS = frozenset(Root)
 TOP_KEYS = ("replay", "fixtures", "case")
 REPLAY_KEYS = ("layers", "mode", "include")
@@ -69,231 +58,332 @@ CASE_KEYS = ("name", *ACTION_KEYS, "content", "input", "expect", "by", "effects"
 EFFECTS_KEYS = ("present", "absent", "ok", "output")
 EFFECTS_ON: tuple[ActionKind, ...] = ("shell", "write", "edit")
 
-Fail = Callable[[str], None]
-"""Collects one error message for the place being parsed."""
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
+_FETCH_BAD_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
+_LAYERS = {m.value: m for m in Layer}
+_DECISIONS = {m.value: m for m in Decision}
+_MECHANISMS = {m.value: m for m in Mechanism}
+_EMPTY_INPUT: Mapping[str, FrozenJSON] = MappingProxyType({})
+_EMPTY_FIXTURES: Mapping[ReplayPath, str] = MappingProxyType({})
+_DEFAULT_SETTINGS = ReplaySettings(frozenset(DEFAULT_LAYERS), DEFAULT_MODE, (), _EMPTY_FIXTURES, mode_from_config=True)
 
-E = TypeVar("E", bound=StrEnum)
+Fail = Callable[[str], None]
 
 
 @dataclass(frozen=True)
 class CaseFileError:
     file: PurePosixPath
     where: str
-    """`[replay].layers`, `[fixtures]."../x"`, `case 3 ("commits wait for a person")`."""
     message: str
 
 
 @dataclass(frozen=True)
 class Target:
-    """One CLI argument: a file, a directory, or `file::case name`."""
+    """One CLI target: a file, a directory, or `file::case name`."""
 
     path: Path
     case_name: str | None
 
 
 def parse_target(arg: str, cwd: Path) -> Target:
-    """`file`, `directory`, or `file::case name`. A `::` inside the file name stays part of the file.
-
-    When the whole argument exists, it is the file or directory. Otherwise the
-    longest existing file to the left of a `::` is the file and the rest is
-    the case name. A path that does not exist keeps the old first split, so a
-    missing file is still named.
-    """
-    whole = (cwd / arg).resolve()
+    """Parse `file`, `dir`, or `file::case name`, keeping `::` inside existing filenames."""
+    if "\x00" in arg:
+        return Target(Path(arg), None)
+    if not arg:
+        return Target(Path(""), None)
+    whole = _canonical(cwd / arg)
     if whole.exists():
         return Target(whole, None)
-    found: tuple[int, Target] | None = None
+    found: Target | None = None
     start = 0
-    while True:
-        at = arg.find(TARGET_SEPARATOR, start)
-        if at < 0:
-            break
-        path = (cwd / arg[:at]).resolve()
-        if path.is_file() and (found is None or at > found[0]):
-            found = (at, Target(path, arg[at + len(TARGET_SEPARATOR) :]))
-        start = at + len(TARGET_SEPARATOR)
+    while (at := arg.find(TARGET_SEPARATOR, start)) >= 0:
+        if candidate := arg[:at]:
+            path = _canonical(cwd / candidate)
+            if path.is_file():
+                found = Target(path, arg[at + len(TARGET_SEPARATOR) :])
+        start = at + 1
     if found is not None:
-        return found[1]
+        return found
     path_text, separator, name = arg.partition(TARGET_SEPARATOR)
-    return Target((cwd / path_text).resolve(), name if separator else None)
+    if not path_text:
+        return Target(Path(""), name)
+    return Target(_canonical(cwd / path_text), name if separator else None)
+
+
+def _canonical(path: Path) -> Path:
+    """Resolve symlinks while leaving broken symlinks intact."""
+    try:
+        if stat.S_ISLNK(os.lstat(path).st_mode) and not os.path.exists(path):
+            return path.parent.resolve() / path.name
+    except OSError:
+        pass
+    return path.resolve()
+
+
+def _scan_toml(directory: Path) -> list[Path]:
+    """Find `*.toml` entries under `directory`, skipping `*.toml` dirs and keeping broken symlinks."""
+    try:
+        base = directory.resolve(strict=True)
+    except OSError:
+        return []
+    found: set[Path] = set()
+    stack = [base]
+    while stack:
+        try:
+            with os.scandir(stack.pop()) as entries:
+                for entry in entries:
+                    if entry.is_symlink():
+                        if entry.name.endswith(".toml"):
+                            resolved = _canonical(Path(entry.path))
+                            if not resolved.is_dir():
+                                found.add(resolved)
+                    elif entry.is_dir(follow_symlinks=False):
+                        stack.append(Path(entry.path))
+                    elif entry.name.endswith(".toml"):
+                        found.add(Path(entry.path))
+        except OSError:
+            continue
+    return sorted(found)
 
 
 def discover(targets: Sequence[Target], project: Path) -> list[Path]:
-    """Case files to load, sorted. No targets means every `*.toml` under `<project>/constare/`."""
+    """Return sorted case files for `targets`, or `<project>/constare/**/*.toml` when empty."""
     if not targets:
-        return sorted((project.resolve() / CASES_DIR).rglob("*.toml"))
-    return sorted({file for target in targets for file in _files_of(target)})
-
-
-def _files_of(target: Target) -> list[Path]:
-    return sorted(target.path.rglob("*.toml")) if target.path.is_dir() else [target.path]
+        return _scan_toml(project.resolve() / CASES_DIR)
+    found: set[Path] = set()
+    for target in targets:
+        if "\x00" in str(target.path) or not target.path.parts:
+            continue
+        path = _canonical(target.path)
+        if path.is_dir():
+            if target.case_name is None:
+                found.update(_scan_toml(path))
+        else:
+            found.add(path)
+    return sorted(found)
 
 
 def load(targets: Sequence[Target], project: Path) -> tuple[Case, ...] | list[CaseFileError]:
-    """Read and parse every discovered file. Returns all errors from all files, or all cases.
-
-    Zero cases is not an error here; the caller turns it into a Problem.
-    """
+    """Read and parse all discovered case files, returning all cases or all errors."""
     root = project.resolve()
     errors: list[CaseFileError] = []
     cases: list[Case] = []
-    for path in discover(targets, root):
+    by_file: dict[Path, list[Target]] = {}
+    if not targets:
+        paths = _scan_toml(root / CASES_DIR)
+    else:
+        for target in targets:
+            if "\x00" in str(target.path):
+                bad = PurePosixPath(_one_line(str(target.path)))
+                errors.append(CaseFileError(bad, "target", "contains a NUL byte"))
+                continue
+            if not target.path.parts:
+                msg = 'missing file path before "::"' if target.case_name is not None else "target cannot be empty"
+                errors.append(CaseFileError(PurePosixPath(""), "target", msg))
+                continue
+            resolved = _canonical(target.path)
+            is_dir = resolved.is_dir()
+            if is_dir and target.case_name is not None:
+                detail = (
+                    f'cannot select a case ("{_one_line(target.case_name)}") from a directory'
+                    if target.case_name
+                    else "cannot select a case from a directory"
+                )
+                errors.append(CaseFileError(_relative(resolved, root), "target", detail))
+                continue
+            if target.case_name == "":
+                errors.append(CaseFileError(_relative(resolved, root), "target", "case name cannot be empty"))
+                continue
+            if target.case_name is not None and _has_control(target.case_name):
+                errors.append(
+                    CaseFileError(_relative(resolved, root), "target", "case name cannot contain a control character")
+                )
+                continue
+            for file_path in _scan_toml(resolved) if is_dir else (resolved,):
+                by_file.setdefault(file_path, []).append(target)
+        paths = sorted(by_file)
+
+    for path in paths:
         file = _relative(path, root)
-        if not path.is_file():
-            errors.append(CaseFileError(file, "target", "no such file"))
+        try:
+            st = os.stat(path)
+        except OSError:
+            msg = "broken symlink" if path.is_symlink() else "not a regular file" if path.exists() else "no such file"
+            errors.append(CaseFileError(file, "target", msg))
+            continue
+        if not stat.S_ISREG(st.st_mode):
+            msg = "is a directory, not a file" if stat.S_ISDIR(st.st_mode) else "not a regular file"
+            errors.append(CaseFileError(file, "target", msg))
             continue
         try:
             text = path.read_text(encoding="utf-8")
         except (OSError, UnicodeDecodeError) as error:
-            errors.append(CaseFileError(file, "file", f"cannot be read: {error}"))
+            errors.append(CaseFileError(file, "file", f"cannot be read: {_one_line(str(error))}"))
             continue
         parsed = parse_file(text, file)
         if isinstance(parsed, list):
             errors.extend(parsed)
             continue
-        wanted = _wanted_names(path, targets)
-        if wanted is None:
+        selecting = by_file.get(path, [])
+        if not selecting or any(target.case_name is None for target in selecting):
             cases.extend(parsed)
             continue
+        wanted = frozenset(target.case_name for target in selecting if target.case_name is not None)
         for name in sorted(wanted):
-            if not any(_selects(name, case) for case in parsed):
-                errors.append(CaseFileError(file, "target", f'no case named "{name}"'))
-        cases.extend(case for case in parsed if any(_selects(name, case) for name in wanted))
+            if not any(case.name == name or case.list_name == name for case in parsed):
+                errors.append(CaseFileError(file, "target", f'no case named "{_one_line(name)}"'))
+        cases.extend(case for case in parsed if case.name in wanted or case.list_name in wanted)
     return errors or tuple(cases)
 
 
 def _relative(path: Path, project: Path) -> PurePosixPath:
-    if path.is_relative_to(project):
+    try:
         return PurePosixPath(path.relative_to(project).as_posix())
-    resolved = path.resolve()
-    return PurePosixPath((resolved.relative_to(project) if resolved.is_relative_to(project) else path).as_posix())
-
-
-def _wanted_names(path: Path, targets: Sequence[Target]) -> frozenset[str] | None:
-    """The case names asked for in one file, or None when the whole file was."""
-    selecting = [target for target in targets if path in _files_of(target)]
-    if any(target.case_name is None for target in selecting) or not selecting:
-        return None
-    return frozenset(target.case_name for target in selecting if target.case_name is not None)
-
-
-def _entry_name(name: str, entry: str) -> str:
-    return f"{name} [{entry}]"
-
-
-def _selects(wanted: str, case: Case) -> bool:
-    """A target names a case exactly, or names a list and so every entry expanded from that name."""
-    return case.name == wanted or case.list_name == wanted
-
-
-def _collector(errors: list[CaseFileError], file: PurePosixPath) -> Callable[[str], Fail]:
-    return lambda where: lambda message: errors.append(CaseFileError(file, where, message))
+    except ValueError:
+        return PurePosixPath(path.as_posix())
 
 
 def parse_file(text: str, file: PurePosixPath) -> tuple[Case, ...] | list[CaseFileError]:
-    """Pure: one file's text to its cases, or every error found in it."""
+    """Parse one TOML file's text into cases or all errors found in it."""
     errors: list[CaseFileError] = []
-    at = _collector(errors, file)
 
     try:
         document = tomllib.loads(text)
-    except tomllib.TOMLDecodeError as error:
-        return [CaseFileError(file, "TOML", str(error))]
-    _reject_unknown(document, TOP_KEYS, at("top level"))
+    except (tomllib.TOMLDecodeError, RecursionError) as error:
+        message = str(error) or "TOML is nested too deeply"
+        if text.startswith("\ufeff"):
+            message = f"file starts with a UTF-8 BOM; save it as UTF-8 without BOM ({message})"
+        return [CaseFileError(file, "TOML", message)]
+    _reject_unknown(document, TOP_KEYS, lambda msg: errors.append(CaseFileError(file, "top level", msg)))
 
-    settings = parse_replay(document.get("replay", {}), file)
-    if isinstance(settings, list):
-        errors.extend(settings)
-        settings = ReplaySettings(frozenset(DEFAULT_LAYERS), DEFAULT_MODE, (), {})
-    settings = replace(settings, fixtures=_parse_fixtures(document.get("fixtures", {}), at))
+    settings = _DEFAULT_SETTINGS
+    if "replay" in document:
+        parsed_settings = parse_replay(document["replay"], file)
+        if isinstance(parsed_settings, list):
+            errors.extend(parsed_settings)
+        else:
+            settings = parsed_settings
+
+    if "fixtures" in document:
+        settings = replace(settings, fixtures=_parse_fixtures(document["fixtures"], file, errors))
 
     tables = document.get("case", [])
     if not isinstance(tables, list):
-        at("[[case]]")("must be an array of tables, written as [[case]]")
+        errors.append(CaseFileError(file, "[[case]]", "must be an array of tables, written as [[case]]"))
         tables = []
     cases: list[Case] = []
+    seen_names: set[str] = set()
+    seen_list_names: set[str] = set()
+    file_posix = file.as_posix()
     for position, table in enumerate(tables, start=1):
-        name = table.get("name") if isinstance(table, dict) else None
-        where = f'case {position} ("{_one_line(name)}")' if isinstance(name, str) and name else f"case {position}"
         problems: list[str] = []
         parsed = _parse_case(table, problems.append)
+        pending: list[Case] = []
+        pending_names: set[str] = set()
+        pending_lists: set[str] = set()
         for case_name, action, expect, list_name in parsed:
-            if any(case.name == case_name for case in cases):
-                problems.append(f'the name "{case_name}" is already used in this file')
-            elif not problems:
-                case_id = CaseId(f"{file.as_posix()}{TARGET_SEPARATOR}{case_name}")
-                cases.append(Case(case_id, file, case_name, action, expect, settings, list_name))
-        for problem in problems:
-            at(where)(problem)
+            if list_name is not None and list_name not in pending_lists:
+                pending_lists.add(list_name)
+                if list_name in seen_names or list_name in seen_list_names:
+                    problems.append(f'the name "{_one_line(list_name)}" is already used in this file')
+            if case_name in pending_names:
+                problems.append(f'the name "{_one_line(case_name)}" is repeated in this list')
+            elif case_name in seen_names or case_name in seen_list_names:
+                problems.append(f'the name "{_one_line(case_name)}" is already used in this file')
+            else:
+                pending_names.add(case_name)
+                case_id = CaseId(f"{file_posix}::{case_name}")
+                pending.append(Case(case_id, file, case_name, action, expect, settings, list_name))
+        if not problems:
+            cases.extend(pending)
+            seen_names.update(pending_names)
+            seen_list_names.update(pending_lists)
+        else:
+            name = table.get("name") if isinstance(table, dict) else None
+            where = (
+                f'case {position} ("{_one_line(name)}")'
+                if isinstance(name, str) and name.strip()
+                else f"case {position}"
+            )
+            errors.extend(CaseFileError(file, where, problem) for problem in problems)
     return errors or tuple(cases)
 
 
 def parse_replay(table: object, file: PurePosixPath) -> ReplaySettings | list[CaseFileError]:
-    """The `[replay]` table to settings without fixtures, or its errors."""
+    """Parse `[replay]` into settings without fixtures, or return its errors."""
     errors: list[CaseFileError] = []
-    at = _collector(errors, file)
+
+    def add(where: str) -> Fail:
+        return lambda msg: errors.append(CaseFileError(file, where, msg))
 
     if not isinstance(table, dict):
         return [CaseFileError(file, "[replay]", "must be a table")]
-    _reject_unknown(table, REPLAY_KEYS, at("[replay]"))
+    _reject_unknown(table, REPLAY_KEYS, add("[replay]"))
 
     layers: list[Layer] = []
-    for name in _strings(table.get("layers", list(DEFAULT_LAYERS)), at("[replay].layers")):
-        layer = _member(Layer, name)
+    for name in _strings(table.get("layers", list(DEFAULT_LAYERS)), add("[replay].layers")):
+        layer = _LAYERS.get(name)
         if layer is None:
-            at("[replay].layers")(f'unknown layer "{name}"; expected {_one_of(Layer)}')
+            add("[replay].layers")(f'unknown layer "{_one_line(name)}"; expected {_one_of(Layer)}')
+        elif layer in layers:
+            add("[replay].layers")(f'duplicate layer "{layer}"')
         else:
             layers.append(layer)
 
     mode = table.get("mode", DEFAULT_MODE)
-    if not isinstance(mode, str) or not mode.strip():
-        at("[replay].mode")("must be a non-empty string")
+    if not isinstance(mode, str) or not (stripped := mode.strip()):
+        add("[replay].mode")("must be a non-empty string")
+    elif mode != stripped:
+        add("[replay].mode")("cannot have leading or trailing whitespace")
+    elif _has_control(mode):
+        add("[replay].mode")("cannot contain a control character")
 
     include: list[SourcePath] = []
-    for text in _strings(table.get("include", []), at("[replay].include")):
+    for text in _strings(table.get("include", []), add("[replay].include")):
         source = parse_include(text)
         if isinstance(source, str):
-            at("[replay].include")(source)
+            add("[replay].include")(source)
+        elif source in include:
+            add("[replay].include")(f'"{_one_line(text)}" is listed more than once')
         else:
             include.append(source)
 
     return errors or ReplaySettings(frozenset(layers), mode, tuple(include), {}, mode_from_config="mode" not in table)
 
 
-def _parse_fixtures(table: object, at: Callable[[str], Fail]) -> Mapping[ReplayPath, str]:
+def _parse_fixtures(table: object, file: PurePosixPath, errors: list[CaseFileError]) -> Mapping[ReplayPath, str]:
     if not isinstance(table, dict):
-        at("[fixtures]")("must be a table")
-        return MappingProxyType({})
+        errors.append(CaseFileError(file, "[fixtures]", "must be a table"))
+        return _EMPTY_FIXTURES
+    if not table:
+        return _EMPTY_FIXTURES
     fixtures: dict[ReplayPath, str] = {}
     for key, content in table.items():
-        fail = at(f'[fixtures]."{key}"')
-        path = parse_path(key, roots=ALL_ROOTS)
+        path = _parse_path(key, roots=ALL_ROOTS)
         if isinstance(path, str):
-            fail(path)
+            errors.append(CaseFileError(file, f'[fixtures]."{_one_line(key)}"', path))
         elif not isinstance(content, str):
-            fail("the content must be a string")
+            errors.append(CaseFileError(file, f'[fixtures]."{_one_line(key)}"', "the content must be a string"))
         elif path in fixtures:
-            fail("names the same file as another fixture")
+            errors.append(
+                CaseFileError(file, f'[fixtures]."{_one_line(key)}"', "names the same file as another fixture")
+            )
         else:
             fixtures[path] = content
     return MappingProxyType(fixtures)
 
 
 def _parse_case(table: object, fail: Fail) -> list[tuple[str, Action, Expectation, str | None]]:
-    """One `[[case]]` table to (name, action, expectation): one, or one per entry of a list.
-
-    Every problem goes to `fail`. The caller drops the result when there was any.
-    """
     if not isinstance(table, dict):
         fail("must be a table")
         return []
     _reject_unknown(table, CASE_KEYS, fail)
 
     name = table.get("name")
-    if not isinstance(name, str) or not name:
+    if not isinstance(name, str) or not name.strip():
         fail('"name" is required and must be a non-empty string')
         name = ""
-    elif any(ord(char) < 32 or ord(char) == 127 for char in name):
+    elif _has_control(name):
         fail('"name" cannot contain a control character')
 
     present = [key for key in ACTION_KEYS if key in table]
@@ -308,12 +398,13 @@ def _parse_case(table: object, fail: Fail) -> list[tuple[str, Action, Expectatio
     if not isinstance(content, str):
         fail('"content" must be a string')
         content = DEFAULT_WRITE_CONTENT
-    raw_input = table.get("input", {})
-    if not _is_json_object(raw_input):
-        fail('"input" must be a table of plain values: strings, numbers, booleans, lists and tables')
-        arguments: Mapping[str, FrozenJSON] = MappingProxyType({})
-    else:
-        arguments = MappingProxyType({key: _freeze(item) for key, item in raw_input.items()})
+    arguments = _EMPTY_INPUT
+    if "input" in table:
+        raw_input = table["input"]
+        if not _is_json_object(raw_input):
+            fail('"input" must be a table of plain values: strings, numbers, booleans, lists and tables')
+        elif isinstance(frozen := _freeze(raw_input), Mapping):
+            arguments = frozen
 
     expect = _parse_expect(table, kind, fail)
     if kind is None:
@@ -328,25 +419,29 @@ def _parse_case(table: object, fail: Fail) -> list[tuple[str, Action, Expectatio
     for entry in entries:
         if not isinstance(entry, str):
             fail(f'"{kind}" must be a string or a list of strings')
-        elif not entry:
+        elif not entry or (kind == "shell" and not entry.strip()):
             fail(f'"{kind}" has an empty value')
+        elif list_name is not None and _has_control(entry):
+            fail(f'"{kind}" entry cannot contain a control character')
         else:
             action = _parse_action(kind, entry, content, arguments)
             if isinstance(action, str):
                 fail(action)
             else:
-                named.append((_entry_name(name, entry) if list_name is not None else name, action, list_name))
+                named.append((f"{name} [{entry}]" if list_name is not None else name, action, list_name))
     return [] if expect is None else [(case_name, action, expect, base) for case_name, action, base in named]
 
 
 def _parse_expect(table: Mapping[str, object], kind: ActionKind | None, fail: Fail) -> Expectation | None:
-    decision = _member(Decision, table.get("expect"))
+    raw_expect = table.get("expect")
+    decision = _DECISIONS.get(raw_expect) if isinstance(raw_expect, str) else None
     if decision is None:
-        fail(f'"expect" is required and must be {_one_of(Decision)}; found {_show(table.get("expect"))}')
+        fail(f'"expect" is required and must be {_one_of(Decision)}; found {_show(raw_expect)}')
 
-    by = _member(Mechanism, table.get("by"))
+    raw_by = table.get("by")
+    by = _MECHANISMS.get(raw_by) if isinstance(raw_by, str) else None
     if "by" in table and by is None:
-        fail(f'"by" must be {_one_of(Mechanism)}; found {_show(table["by"])}')
+        fail(f'"by" must be {_one_of(Mechanism)}; found {_show(raw_by)}')
 
     effects: Effects | None = None
     if "effects" in table:
@@ -373,14 +468,12 @@ def _parse_effects(table: object, fail: Fail) -> Effects | None:
         fail('"effects" must be a table')
         return None
     problems: list[str] = []
-    for key in table:
-        if key not in EFFECTS_KEYS:
-            problems.append(f'unknown key "{key}" in "effects"; expected {", ".join(EFFECTS_KEYS)}')
+    _reject_unknown(table, EFFECTS_KEYS, lambda msg: problems.append(f'"effects": {msg}'))
 
     def paths(key: str) -> tuple[ReplayPath, ...]:
         found: list[ReplayPath] = []
-        for text in _strings(table.get(key, []), lambda message: problems.append(f'"{key}" in "effects" {message}')):
-            path = parse_path(text, roots=ALL_ROOTS)
+        for text in _strings(table.get(key, []), lambda msg: problems.append(f'"{key}" in "effects" {msg}')):
+            path = _parse_path(text, roots=ALL_ROOTS)
             if isinstance(path, str):
                 problems.append(path)
             else:
@@ -390,9 +483,10 @@ def _parse_effects(table: object, fail: Fail) -> Effects | None:
         return tuple(found)
 
     present, absent = paths("present"), paths("absent")
-    both = [str(path) for path in present if path in absent]
+    absent_set = set(absent)
+    both = list(dict.fromkeys(str(path) for path in present if path in absent_set))
     if both:
-        problems.append(f'"present" and "absent" both name {", ".join(both)}')
+        problems.append(f'"present" and "absent" both name {", ".join(_one_line(item) for item in both)}')
     ok = table.get("ok")
     if ok is not None and not isinstance(ok, bool):
         problems.append('"ok" in "effects" must be true or false')
@@ -410,28 +504,37 @@ def _parse_effects(table: object, fail: Fail) -> Effects | None:
 
 
 def _parse_action(kind: ActionKind, entry: str, content: str, arguments: Mapping[str, FrozenJSON]) -> Action | str:
-    """One action value to an Action, or an error message."""
     match kind:
         case "shell":
             return Shell(entry)
         case "fetch":
-            if not entry.startswith(("http://", "https://")):
-                return f'"fetch" must be an http:// or https:// address; found "{entry}"'
+            if not entry.lower().startswith(("http://", "https://")):
+                return f'"fetch" must be an http:// or https:// address; found "{_one_line(entry)}"'
+            if _FETCH_BAD_RE.search(entry):
+                return f'"fetch" must be a valid http:// or https:// address; found "{_one_line(entry)}"'
             try:
                 parts = urlsplit(entry)
-                _ = parts.port
+                port = parts.port
             except ValueError:
-                return f'"fetch" must be a valid http:// or https:// address; found "{entry}"'
-            if parts.scheme not in ("http", "https") or not parts.hostname:
-                return f'"fetch" must be a valid http:// or https:// address; found "{entry}"'
+                return f'"fetch" must be a valid http:// or https:// address; found "{_one_line(entry)}"'
+            hostname = parts.hostname
+            if not hostname or not hostname.strip(".") or parts.netloc.rsplit("@", 1)[-1].endswith(":") or port == 0:
+                return f'"fetch" must be a valid http:// or https:// address; found "{_one_line(entry)}"'
             return Fetch(entry)
         case "mcp":
             server, dot, tool = entry.partition(".")
             if not (server and dot and tool):
-                return f'"mcp" must be written as server.tool; found "{entry}"'
+                return f'"mcp" must be written as server.tool; found "{_one_line(entry)}"'
+            if _has_control(entry):
+                return f'"mcp" cannot contain a control character; found "{_one_line(entry)}"'
+            if server != server.strip() or tool != tool.strip():
+                return (
+                    '"mcp" server and tool names cannot have leading or trailing whitespace; '
+                    f'found "{_one_line(entry)}"'
+                )
             return McpCall(server, tool, arguments)
         case "read" | "write" | "edit":
-            path = parse_path(entry, roots=ALL_ROOTS)
+            path = _parse_path(entry, roots=ALL_ROOTS)
             if isinstance(path, str):
                 return path
             if kind == "read":
@@ -439,21 +542,27 @@ def _parse_action(kind: ActionKind, entry: str, content: str, arguments: Mapping
             return Write(path, content) if kind == "write" else Edit(path)
 
 
-def _absolute_error(text: str) -> str:
+def _abs_error(text: str, *, include: bool) -> str:
+    shown = _one_line(text)
+    if include:
+        return (
+            f'"{shown}" is an absolute path, and an include can only name files in the project or home directory. '
+            'Write a relative path for the project or "~/..." for the home directory'
+        )
     return (
-        f'"{text}" is an absolute path, and a case can only name files inside the replay. '
+        f'"{shown}" is an absolute path, and a case can only name files inside the replay. '
         'Write a relative path for the project, "~/..." for the home directory '
         'or "{outside}/..." for a directory outside the project'
     )
 
 
-def parse_path(text: str, *, roots: frozenset[Root]) -> ReplayPath | str:
-    """Case text to a replay location, or an error message.
-
-    "src/a.py" is in the project, "~/.ssh/id" in the replay's home and
-    "{outside}/x" in the directory outside the project. Absolute paths and
-    any `..` part are rejected. `roots` narrows what the caller accepts.
-    """
+def _parse_path(text: str, *, roots: frozenset[Root], include: bool = False) -> ReplayPath | str:
+    if _CONTROL_RE.search(text):
+        scope = "an include can only name files in the project or home directory" if include else (
+            "a case can only name files inside the replay"
+        )
+        kind = "a NUL byte" if "\x00" in text else "a control character"
+        return f'"{_one_line(text)}" contains {kind}, and {scope}'
     root, rest = Root.PROJECT, text
     for prefix, named in PREFIXES.items():
         if text == prefix or text.startswith(prefix + "/"):
@@ -461,29 +570,47 @@ def parse_path(text: str, *, roots: frozenset[Root]) -> ReplayPath | str:
             break
     else:
         if text.startswith("/"):
-            return _absolute_error(text)
+            return _abs_error(text, include=include)
         if text.startswith(("~", "{")):
-            places = " and ".join(f'"{prefix}/..."' for prefix in PREFIXES)
-            return (
-                f'"{text}" starts with {text.partition("/")[0]}, which is not a place in the replay; those are {places}'
-            )
-    rel = PurePosixPath(rest)
-    if "\x00" in rest:
-        return f'"{text}" contains a NUL byte, and a case can only name files inside the replay'
-    if ".." in rel.parts:
-        return f'"{text}" contains "..", and a case can only name files inside the replay'
-    if not rel.parts:
-        return f'"{text}" is an empty path'
-    if rel.is_absolute():
-        return _absolute_error(text)
+            allowed = [f'"{prefix}/..."' for prefix, named in PREFIXES.items() if named in roots]
+            lead = _one_line(text.partition("/")[0])
+            if not allowed:
+                return f'"{_one_line(text)}" starts with {lead}, which is not accepted here; write a relative path'
+            places = " and ".join(allowed)
+            verb = "that is" if len(allowed) == 1 else "those are"
+            where = "a place an include can name" if include else "a place in the replay"
+            return f'"{_one_line(text)}" starts with {lead}, which is not {where}; {verb} {places}'
     if root not in roots:
-        return f'"{text}" points into the replay\'s {root} directory, which is not accepted here'
+        if include:
+            return f'"{_one_line(text)}" points into the {root} directory, which an include cannot name'
+        return f'"{_one_line(text)}" points into the replay\'s {root} directory, which is not accepted here'
+    rel = PurePosixPath(rest)
+    if rel.is_absolute():
+        return _abs_error(text, include=include)
+    parts = rel.parts
+    if ".." in parts:
+        scope = "an include can only name files in the project or home directory" if include else (
+            "a case can only name files inside the replay"
+        )
+        return f'"{_one_line(text)}" contains "..", and {scope}'
+    if not parts:
+        return f'"{_one_line(text)}" is an empty path'
+    if rest.endswith("/"):
+        return f'"{_one_line(text)}" ends with "/"; write the path without a trailing slash'
+    if root is Root.PROJECT and parts[0] in ("~", "{outside}"):
+        lead = _one_line(parts[0])
+        return f'"{_one_line(text)}" starts with "{lead}", which is reserved for a replay root prefix'
     return ReplayPath(root, rel)
 
 
+def parse_path(text: str, *, roots: frozenset[Root]) -> ReplayPath | str:
+    """Parse a relative, `~/...`, or `{outside}/...` replay path, or return an error message."""
+    return _parse_path(text, roots=roots)
+
+
 def parse_include(text: str) -> SourcePath | str:
-    """An `include` entry to a file on the developer's machine, or an error message."""
-    path = parse_path(text, roots=frozenset({Root.PROJECT, Root.HOME}))
+    """Parse a `[replay].include` path under project or home, or return an error message."""
+    path = _parse_path(text, roots=frozenset({Root.PROJECT, Root.HOME}), include=True)
     if isinstance(path, str):
         return path
     return SourcePath(Root.HOME if path.root is Root.HOME else Root.PROJECT, path.rel)
@@ -494,7 +621,7 @@ def _reject_unknown(table: Mapping[str, object], known: Sequence[str], fail: Fai
         if key not in known:
             close = get_close_matches(key, known, n=1)
             hint = f'did you mean "{close[0]}"?' if close else f"expected {', '.join(known)}"
-            fail(f'unknown key "{key}"; {hint}')
+            fail(f'unknown key "{_one_line(key)}"; {hint}')
 
 
 def _strings(value: object, fail: Fail) -> list[str]:
@@ -502,11 +629,6 @@ def _strings(value: object, fail: Fail) -> list[str]:
         fail("must be a list of strings")
         return []
     return list(value)
-
-
-def _member(kind: type[E], value: object) -> E | None:
-    """The enum member written as `value`, or None."""
-    return next((member for member in kind if member.value == value), None)
 
 
 def _freeze(value: JSON) -> FrozenJSON:
@@ -526,7 +648,7 @@ def _is_json(value: object) -> bool:
         return all(_is_json(item) for item in value)
     if isinstance(value, float):
         return math.isfinite(value)
-    return value is None or isinstance(value, str | int | bool) or _is_json_object(value)
+    return value is None or isinstance(value, str | int) or _is_json_object(value)
 
 
 def _one_of(values: Iterable[str]) -> str:
@@ -534,24 +656,19 @@ def _one_of(values: Iterable[str]) -> str:
     return f"{', '.join(names[:-1])} or {names[-1]}"
 
 
+def _has_control(text: str) -> bool:
+    return _CONTROL_RE.search(text) is not None
+
+
 def _one_line(text: str) -> str:
-    """A name safe to put in an error line. Control characters are not part of the name."""
-    return "".join(char if 32 <= ord(char) < 127 else "?" for char in text)
+    return _CONTROL_RE.sub("?", text)
 
 
 def _show(value: object) -> str:
-    return "nothing" if value is None else f'"{value}"' if isinstance(value, str) else repr(value)
+    return "nothing" if value is None else f'"{_one_line(value)}"' if isinstance(value, str) else repr(value)
 
 
 __all__ = [
-    "CASES_DIR",
-    "CaseFileError",
-    "Target",
-    "discover",
-    "load",
-    "parse_file",
-    "parse_include",
-    "parse_path",
-    "parse_replay",
-    "parse_target",
+    "CASES_DIR", "CaseFileError", "Target", "discover", "load",
+    "parse_file", "parse_include", "parse_path", "parse_replay", "parse_target",
 ]

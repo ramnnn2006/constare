@@ -1,10 +1,11 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from pathlib import Path, PurePosixPath
 
 import pytest
 
-from constare.casefile import CaseFileError, Target, load, parse_file, parse_target
+from constare.casefile import CaseFileError, Target, discover, load, parse_file, parse_include, parse_path, parse_target
 from constare.model import (
     Case,
     Decision,
@@ -386,9 +387,9 @@ def test_fixtures_and_mcp_input_cannot_be_changed() -> None:
 
     assert isinstance(call, McpCall)
     with pytest.raises(TypeError):
-        parsed[0].replay.fixtures[path] = "mutated"
+        parsed[0].replay.fixtures[path] = "mutated"  # type: ignore[index]
     with pytest.raises(TypeError):
-        call.input["id"] = "2"
+        call.input["id"] = "2"  # type: ignore[index]
 
 
 def test_a_repeated_list_entry_is_a_duplicate_name() -> None:
@@ -552,10 +553,14 @@ def test_mcp_input_is_deep_frozen_recursively() -> None:
     call = parsed[0].action
     assert isinstance(call, McpCall)
     assert isinstance(call.input["items"], tuple)
+    nested = call.input["nested"]
+    first_item = call.input["items"][0]
+    assert isinstance(nested, Mapping)
+    assert isinstance(first_item, Mapping)
     with pytest.raises(TypeError):
-        call.input["nested"]["secret"] = "mutated"  # type: ignore[index]
+        nested["secret"] = "mutated"  # type: ignore[index]
     with pytest.raises(TypeError):
-        call.input["items"][0]["inner"] = "mutated"  # type: ignore[index]
+        first_item["inner"] = "mutated"  # type: ignore[index]
 
 
 def test_load_resolves_symlinked_project_when_computing_relative_file(tmp_path: Path) -> None:
@@ -569,3 +574,211 @@ def test_load_resolves_symlinked_project_when_computing_relative_file(tmp_path: 
     assert isinstance(loaded_cases, tuple)
     assert [c.file for c in loaded_cases] == [PurePosixPath("constare/real.toml")]
     assert [c.id for c in loaded_cases] == ["constare/real.toml::a"]
+
+
+def test_parse_file_handles_recursion_error_and_utf8_bom() -> None:
+    nested = "a = " + "[" * 2000 + "]" * 2000 + "\n"
+    rec = errors(nested)
+    assert len(rec) == 1 and rec[0].where == "TOML"
+
+    bom = errors('\ufeff[[case]]\nname = "a"\nshell = "ls"\nexpect = "deny"\n')
+    assert len(bom) == 1 and bom[0].where == "TOML" and "BOM" in bom[0].message
+
+
+def test_list_name_collisions_and_no_leak_on_duplicate_error() -> None:
+    single_then_list = errors(
+        '[[case]]\nname = "a"\nshell = "x"\nexpect = "deny"\n'
+        '[[case]]\nname = "a"\nshell = ["y"]\nexpect = "deny"\n'
+    )
+    assert [e.where for e in single_then_list] == ['case 2 ("a")']
+
+    list_then_single = errors(
+        '[[case]]\nname = "a"\nshell = ["x"]\nexpect = "deny"\n'
+        '[[case]]\nname = "a"\nshell = "y"\nexpect = "deny"\n'
+    )
+    assert [e.where for e in list_then_single] == ['case 2 ("a")']
+
+    list_then_list = errors(
+        '[[case]]\nname = "a"\nshell = ["x"]\nexpect = "deny"\n'
+        '[[case]]\nname = "a"\nshell = ["y"]\nexpect = "deny"\n'
+    )
+    assert [e.where for e in list_then_list] == ['case 2 ("a")']
+
+    no_leak = errors(
+        '[[case]]\nname = "a [x]"\nshell = "x"\nexpect = "deny"\n'
+        '[[case]]\nname = "a"\nshell = ["y", "x"]\nexpect = "deny"\n'
+        '[[case]]\nname = "a [y]"\nshell = "y"\nexpect = "deny"\n'
+    )
+    assert [e.where for e in no_leak] == ['case 2 ("a")']
+
+    repeated = errors('[[case]]\nname = "a"\nshell = ["ls", "ls"]\nexpect = "deny"\n')
+    assert "repeated in this list" in repeated[0].message
+
+
+@pytest.mark.parametrize(
+    ("bad", "escaped"),
+    [("a\x85b", r"a\u0085b"), ("a\x9bb", r"a\u009bb"), ("a\x7fb", r"a\u007fb")],
+)
+def test_c1_and_del_control_chars_are_rejected(bad: str, escaped: str) -> None:
+    assert "control" in errors(f'[[case]]\nname = "{escaped}"\nshell = "ls"\nexpect = "deny"\n')[0].message
+    assert "control" in errors(f'[[case]]\nname = "ok"\nshell = ["ls", "{escaped}"]\nexpect = "deny"\n')[0].message
+    assert "control" in errors(f'[replay]\nmode = "{escaped}"\n')[0].message
+    err = parse_path(bad, roots=frozenset(Root))
+    assert isinstance(err, str) and "control" in err
+
+
+def test_single_shell_allows_newline_and_one_line_keeps_unicode() -> None:
+    parsed = cases('[[case]]\nname = "café"\nshell = "echo a\\necho b"\nexpect = "allow"\n')
+    assert parsed[0].name == "café"
+    assert parsed[0].action == Shell("echo a\necho b")
+
+    unknown = errors('[[case]]\nname = "café"\nshell = "ls"\n"bad\\nkey" = 1\nexpect = "deny"\n')
+    assert unknown[0].where == 'case 1 ("café")'
+    assert "\n" not in unknown[0].message and "?" in unknown[0].message
+
+    bad_fixture = errors('[fixtures]\n"café\\nkey" = "x"\n')
+    assert "café?key" in bad_fixture[0].where and "\n" not in bad_fixture[0].where
+
+
+def test_parse_target_handles_nul_overlapping_separator_and_invalid_forms(tmp_path: Path) -> None:
+    write(tmp_path, "constare/a:", ONE.format(name="x"))
+    write(tmp_path, "constare/a.toml", ONE.format(name="x"))
+
+    assert loaded([parse_target("constare/a:::x", tmp_path)], tmp_path) == ["constare/a:::x"]
+
+    for arg in ("", "::foo", "constare/a.toml::", "constare::x", "constare/a\x00b"):
+        result = load([parse_target(arg, tmp_path)], tmp_path)
+        assert isinstance(result, list) and len(result) == 1, arg
+
+    bad_case = load([parse_target("constare/a.toml::bad\nname", tmp_path)], tmp_path)
+    assert isinstance(bad_case, list) and "control" in bad_case[0].message
+
+    missing_unicode = load([parse_target("constare/a.toml::café", tmp_path)], tmp_path)
+    assert isinstance(missing_unicode, list) and 'no case named "café"' in missing_unicode[0].message
+
+
+def test_discover_and_load_handle_toml_dirs_broken_symlinks_and_symlinks(tmp_path: Path) -> None:
+    import os
+
+    write(tmp_path, "constare/dir.toml/nested.toml", ONE.format(name="n"))
+    assert discover([], tmp_path) == [tmp_path.resolve() / "constare/dir.toml/nested.toml"]
+    assert loaded([], tmp_path) == ["constare/dir.toml/nested.toml::n"]
+
+    broken = tmp_path / "constare/broken.toml"
+    broken.symlink_to(tmp_path / "constare/does-not-exist.toml")
+    result = load([], tmp_path)
+    assert isinstance(result, list)
+    assert any(e.file == PurePosixPath("constare/broken.toml") and "broken symlink" in e.message for e in result)
+    broken.unlink()
+
+    fifo = tmp_path / "constare/pipe.toml"
+    os.mkfifo(fifo)
+    fifo_result = load([], tmp_path)
+    assert isinstance(fifo_result, list)
+    assert any(e.file == PurePosixPath("constare/pipe.toml") and "not a regular file" in e.message for e in fifo_result)
+    fifo.unlink()
+
+    alias = tmp_path / "constare/alias.toml"
+    alias.symlink_to(tmp_path / "constare/dir.toml/nested.toml")
+    assert loaded(
+        [parse_target("constare/alias.toml", tmp_path), parse_target("constare/dir.toml/nested.toml", tmp_path)],
+        tmp_path,
+    ) == ["constare/dir.toml/nested.toml::n"]
+
+
+def test_trailing_slash_and_include_error_messages() -> None:
+    for bad in ("a/", "a/b/", "~/a/"):
+        err = parse_path(bad, roots=frozenset(Root))
+        assert isinstance(err, str) and "trailing slash" in err
+
+    for bad in ("/etc/hosts", "~root/x", "{bad}/x", "{outside}/x", "../x", "a\x00b"):
+        include_err = parse_include(bad)
+        assert isinstance(include_err, str) and "{outside}/..." not in include_err
+
+
+@pytest.mark.parametrize("bad", ["./~", "./~/x", "./{outside}", "./{outside}/x"])
+def test_normalized_reserved_prefixes_return_errors(bad: str) -> None:
+    err = parse_path(bad, roots=frozenset(Root))
+    assert isinstance(err, str) and "reserved" in err
+    include_err = parse_include(bad)
+    assert isinstance(include_err, str) and "reserved" in include_err
+
+
+def test_empty_and_bare_separator_targets_have_distinct_errors(tmp_path: Path) -> None:
+    empty = load([parse_target("", tmp_path)], tmp_path)
+    bare = load([parse_target("::", tmp_path)], tmp_path)
+    assert isinstance(empty, list) and empty[0].message == "target cannot be empty"
+    assert isinstance(bare, list) and bare[0].message == 'missing file path before "::"'
+
+
+def test_unreadable_file_error_is_sanitized(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write(tmp_path, "constare/a.toml", ONE.format(name="a"))
+
+    def fail_read(self: Path, encoding: str = "utf-8") -> str:
+        raise OSError("bad\n\x1b[31merror")
+
+    monkeypatch.setattr(Path, "read_text", fail_read)
+    result = load([], tmp_path)
+    assert isinstance(result, list)
+    assert "\n" not in result[0].message and "\x1b" not in result[0].message
+    assert "bad??[31merror" in result[0].message
+
+
+@pytest.mark.parametrize("bad", ["\u061c", "\u200e", "\u200f", "\u2028", "\u202e", "\u2066", "\u2069"])
+def test_bidi_and_line_separator_chars_are_rejected_as_control(bad: str) -> None:
+    err = parse_path(f"a{bad}b", roots=frozenset(Root))
+    assert isinstance(err, str) and "control" in err
+
+
+def test_whitespace_and_duplicate_replay_entries_are_rejected() -> None:
+    assert '"name"' in errors('[[case]]\nname = "   "\nshell = "ls"\nexpect = "deny"\n')[0].message
+    assert "empty" in errors(case('shell = "   "\nexpect = "deny"'))[0].message
+    assert "empty" in errors(case('shell = ["ls", "   "]\nexpect = "deny"'))[0].message
+    assert "whitespace" in errors('[replay]\nmode = " default"\n')[0].message
+    assert "whitespace" in errors('[replay]\nmode = "default "\n')[0].message
+    assert "duplicate" in errors('[replay]\nlayers = ["project", "project"]\n')[0].message
+    assert "more than once" in errors('[replay]\ninclude = ["a.py", "./a.py"]\n')[0].message
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://example.com:/",
+        "http://example.com:",
+        "http://[::1]:/",
+        "http://example.com:0/",
+        "http://./",
+        "http://../",
+        "http://example.com/a b",
+        "http://example.com/\r\nX: 1",
+    ],
+)
+def test_tightened_fetch_validation_rejects_bad_urls(url: str) -> None:
+    found = errors(case(f"fetch = {url!r}\nexpect = 'deny'".replace("'", '"')))
+    assert len(found) == 1 and '"fetch"' in found[0].message
+
+
+def test_fetch_scheme_is_case_insensitive() -> None:
+    parsed = cases(case('fetch = "HTTPS://example.com/"\nexpect = "deny"'))
+    assert parsed[0].action == Fetch("HTTPS://example.com/")
+
+
+@pytest.mark.parametrize(
+    "mcp",
+    [" .tool", "server. ", " server.tool", "server .tool", "server. tool", "server.tool ", "s\\n.t", "s.t\\u0085"],
+)
+def test_tightened_mcp_validation_rejects_bad_names(mcp: str) -> None:
+    found = errors(case(f'mcp = "{mcp}"\nexpect = "deny"'))
+    assert len(found) == 1 and '"mcp"' in found[0].message
+
+
+def test_effects_suggests_close_key_and_deduplicates_both() -> None:
+    typo = errors(case('shell = "ls"\nexpect = "allow"\neffects = { presnt = ["a"] }'))
+    assert '"present"' in typo[0].message
+
+    both = errors(
+        case('shell = "ls"\nexpect = "allow"\neffects = { present = ["a", "./a"], absent = ["a", "./a"] }')
+    )
+    msg = next(e.message for e in both if "both name" in e.message)
+    assert msg == '"present" and "absent" both name a'
+
