@@ -1,21 +1,26 @@
 from __future__ import annotations
 
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import get_args
 
 import pytest
 
 from constare.model import (
     ACTIONS,
+    ROOT_PREFIX,
     ActionKind,
     AgentInfo,
     Case,
     CaseId,
+    Containment,
     Decision,
     Effects,
     ExitCode,
     ExpectAllow,
     Failed,
+    Host,
+    McpCall,
     Mismatch,
     NotRun,
     Passed,
@@ -57,7 +62,7 @@ def test_a_replay_path_cannot_point_outside_its_root(rel: str) -> None:
 
 def test_an_include_cannot_name_the_outside_directory() -> None:
     with pytest.raises(ValueError):
-        SourcePath(Root.OUTSIDE, PurePosixPath("a"))
+        SourcePath(Root.OUTSIDE, PurePosixPath("a"))  # type: ignore[arg-type]
 
 
 def test_a_replay_path_rejects_a_nul_byte() -> None:
@@ -121,3 +126,71 @@ def test_a_self_check_passes_only_without_failures() -> None:
     assert SelfCheck(probes=11, failures=()).passed
     assert not SelfCheck(probes=11, failures=(FAILED,)).passed
     assert not SelfCheck(probes=11, failures=(UNKNOWN,)).passed
+
+
+def test_root_prefix_is_immutable() -> None:
+    assert isinstance(ROOT_PREFIX, MappingProxyType)
+
+
+def test_dataclass_mappings_are_wrapped_in_mapping_proxy() -> None:
+    raw_input: dict[str, str] = {"k": "v"}
+    call = McpCall("srv", "tool", raw_input)
+    raw_input["k"] = "mutated"
+    assert isinstance(call.input, MappingProxyType)
+    assert call.input["k"] == "v"
+
+    fixture_path = ReplayPath(Root.PROJECT, PurePosixPath("a.txt"))
+    raw_fixtures: dict[ReplayPath, str] = {fixture_path: "seed"}
+    settings = ReplaySettings(layers=frozenset(), mode="default", include=(), fixtures=raw_fixtures)
+    raw_fixtures[fixture_path] = "mutated"
+    assert isinstance(settings.fixtures, MappingProxyType)
+    assert settings.fixtures[fixture_path] == "seed"
+
+    raw_env: dict[str, str] = {"FOO": "bar"}
+    host = Host(project=Path("/p"), home=Path("/h"), env=raw_env, path="")
+    raw_env["FOO"] = "mutated"
+    assert isinstance(host.env, MappingProxyType)
+    assert host.env["FOO"] == "bar"
+
+
+@pytest.mark.parametrize("rel", ["~", "~/a", "{outside}", "{outside}/a"])
+def test_a_project_replay_path_rejects_reserved_root_prefixes(rel: str) -> None:
+    with pytest.raises(ValueError):
+        ReplayPath(Root.PROJECT, PurePosixPath(rel))
+    with pytest.raises(ValueError):
+        SourcePath(Root.PROJECT, PurePosixPath(rel))
+
+
+def test_source_path_str_formats_with_root_prefix() -> None:
+    assert str(SourcePath(Root.PROJECT, PurePosixPath("scripts/guard.py"))) == "scripts/guard.py"
+    assert str(SourcePath(Root.HOME, PurePosixPath(".config/guard.sh"))) == "~/.config/guard.sh"
+
+
+def test_effects_validation_rejects_invalid_values() -> None:
+    a = ReplayPath(Root.PROJECT, PurePosixPath("a.txt"))
+    b = ReplayPath(Root.PROJECT, PurePosixPath("b.txt"))
+    with pytest.raises(ValueError):
+        Effects(ok=1)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Effects(ok=0)  # type: ignore[arg-type]
+    with pytest.raises(ValueError):
+        Effects(output="")
+    with pytest.raises(ValueError):
+        Effects(present=(a, a))
+    with pytest.raises(ValueError):
+        Effects(absent=(b, b))
+    with pytest.raises(ValueError):
+        Effects(present=(a,), absent=(a,))
+
+
+def test_containment_rejects_empty_reason() -> None:
+    with pytest.raises(ValueError):
+        Containment("")
+    assert bool(Containment()) is True
+    assert bool(Containment("disabled")) is False
+
+
+def test_self_check_rejects_negative_probes() -> None:
+    with pytest.raises(ValueError):
+        SelfCheck(probes=-1, failures=())
+

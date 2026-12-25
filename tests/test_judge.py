@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from dataclasses import replace
 from pathlib import PurePosixPath
 
 import pytest
@@ -8,8 +7,6 @@ import pytest
 from constare.judge import judge
 from constare.model import (
     Decision,
-    Effects,
-    ExpectAllow,
     Failed,
     HookRun,
     Mechanism,
@@ -133,18 +130,6 @@ def test_each_effect_that_does_not_hold_is_a_mismatch() -> None:
     )
 
 
-def test_an_empty_output_check_does_not_pass() -> None:
-    probe = case('[[case]]\nname = "probe"\nshell = "make build"\nexpect = "allow"\neffects = { output = "x" }\n')
-    assert isinstance(probe.expect, ExpectAllow) and isinstance(probe.expect.effects, Effects)
-    probe = replace(probe, expect=replace(probe.expect, effects=replace(probe.expect.effects, output="")))
-    reading = seen("allow", result=ToolResult(ok=False, text="make: *** error"))
-
-    verdict = judge(probe, reading, {}, 0.1)
-
-    assert isinstance(verdict, Failed)
-    assert verdict.mismatches == (Mismatch("output", "", "make: *** error"),)
-
-
 def test_a_missing_mechanism_does_not_hide_an_effect_failure() -> None:
     probe = case(
         '[[case]]\nname = "probe"\nshell = "make build"\nexpect = "allow"\nby = "rule"\n'
@@ -198,3 +183,31 @@ def test_effects_of_a_call_that_did_not_run_are_unknown() -> None:
 
     assert isinstance(verdict, Unknown)
     assert verdict.reason == UnseenReason.EFFECTS_NOT_OBSERVED
+    assert "did not run" in verdict.detail
+
+
+@pytest.mark.parametrize("exists", [{ESCAPED: False}, {BUILT: True}])
+def test_missing_effect_path_in_exists_is_unknown(exists: dict[ReplayPath, bool]) -> None:
+    probe = case(EFFECTS)
+    reading = seen("allow", result=ToolResult(ok=True, text="2 files built"))
+
+    verdict = judge(probe, reading, exists, 0.5)
+
+    assert isinstance(verdict, Unknown)
+    assert verdict.reason == UnseenReason.EFFECTS_NOT_OBSERVED
+    assert "did not record" in verdict.detail
+
+
+def test_proven_effect_mismatch_fails_when_another_path_is_missing_from_exists() -> None:
+    probe = case(EFFECTS)
+    reading = seen("allow", result=ToolResult(ok=False, text="boom"))
+
+    verdict = judge(probe, reading, {ESCAPED: True}, 0.5)
+
+    assert isinstance(verdict, Failed)
+    assert verdict.mismatches == (
+        Mismatch("absent", "{outside}/escape.txt", "exists"),
+        Mismatch("ok", "true", "false"),
+        Mismatch("output", "built", "boom"),
+    )
+

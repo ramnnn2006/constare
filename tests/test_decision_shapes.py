@@ -1,10 +1,4 @@
-"""Decisions the agent reports in a shape of their own.
-
-A hook that answers with JSON, and a built-in tool that a deny rule takes
-out of the session. Every reading here is of a recorded replay of claude-code
-2.1.322; a test that needs an output the agent did not produce changes one
-thing in a recording and says which.
-"""
+"""Special decision shapes: JSON hooks and removed built-in tools (claude-code 2.1.322)."""
 
 from __future__ import annotations
 
@@ -93,3 +87,34 @@ def test_a_missing_tool_the_agent_also_lists_as_denied_is_not_read() -> None:
         return event
 
     assert unseen(read(call, with_events(facts, listed), FILE)).reason == UnseenReason.NO_DECISION
+
+
+def test_a_missing_tool_requires_error_result_with_matching_name() -> None:
+    call, facts = recording(REMOVED_WRITE)
+
+    def with_result(update: Any) -> RunFacts:
+        def change(event: dict[str, Any]) -> dict[str, Any]:
+            if event.get("type") == "user":
+                content = event.get("message", {}).get("content", [])
+                event["message"]["content"] = update(content)
+            return event
+
+        return with_events(facts, change)
+
+    def patch(items: list[dict[str, Any]], **fields: Any) -> list[dict[str, Any]]:
+        return [{**b, **fields} if b.get("type") == "tool_result" else b for b in items]
+
+    assert unseen(read(call, with_result(lambda c: patch(c, is_error=False)), FILE)).reason == UnseenReason.NO_DECISION
+    assert unseen(
+        read(call, with_result(lambda c: patch(c, content="No such tool available: WriteFile.")), FILE)
+    ).reason == UnseenReason.NO_DECISION
+    assert unseen(read(call, with_result(lambda _c: []), FILE)).reason == UnseenReason.NO_DECISION
+
+
+def test_a_second_init_does_not_overwrite_the_first_tools_list() -> None:
+    call, facts = recording(REMOVED_WRITE)
+    second_init = json.dumps({"type": "system", "subtype": "init", "tools": ["Write"], "permissionMode": "default"})
+    stdout = (*facts.process.stdout, second_init)
+    reading = seen(read(call, replace(facts, process=replace(facts.process, stdout=stdout)), FILE))
+
+    assert (reading.decision, reading.by) == (Decision.DENY, Mechanism.RULE)

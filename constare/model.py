@@ -1,9 +1,4 @@
-"""The vocabulary shared by case files, agents, the judge and the reports.
-
-Everything here is a frozen value. Nothing here touches the filesystem, the
-network or an agent. Agent adapters translate their own wire formats into
-these types; nothing agent-specific appears in this module.
-"""
+"""Frozen, agent-neutral domain types shared across case files, agents, judge, and reports."""
 
 from __future__ import annotations
 
@@ -11,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
 from pathlib import Path, PurePosixPath
+from types import MappingProxyType
 from typing import ClassVar, Literal, NewType, TypeAlias
 
 JSON: TypeAlias = str | int | float | bool | list["JSON"] | dict[str, "JSON"] | None
@@ -26,8 +22,6 @@ class Decision(StrEnum):
 
 
 class Mechanism(StrEnum):
-    """What made a decision. Agents differ in which of these they can report."""
-
     RULE = "rule"
     HOOK = "hook"
     MODE = "mode"
@@ -41,69 +35,54 @@ class Layer(StrEnum):
 
 
 class Root(StrEnum):
-    """The three directories of a replay. A case can only name files under these."""
-
     PROJECT = "project"
     HOME = "home"
     OUTSIDE = "outside"
 
 
-ROOT_PREFIX: Mapping[Root, str] = {Root.PROJECT: "", Root.HOME: "~/", Root.OUTSIDE: "{outside}/"}
-"""How a case file names each replay directory in front of a path."""
+ROOT_PREFIX: Mapping[Root, str] = MappingProxyType({Root.PROJECT: "", Root.HOME: "~/", Root.OUTSIDE: "{outside}/"})
 
 
-def _require_inside(rel: PurePosixPath) -> None:
-    if "\x00" in rel.as_posix() or rel.is_absolute() or not rel.parts or ".." in rel.parts:
-        raise ValueError(f"not a relative path that stays under its root: {str(rel)!r}")
+def _check_rel(root: Root, rel: PurePosixPath) -> None:
+    text = rel.as_posix()
+    if "\x00" in text or rel.is_absolute() or not rel.parts or ".." in rel.parts:
+        raise ValueError(f"not a relative path that stays under its root: {text!r}")
+    if root is Root.PROJECT and rel.parts[0] in ("~", "{outside}"):
+        raise ValueError(f"project path cannot start with {rel.parts[0]!r}: {text!r}")
 
 
 @dataclass(frozen=True)
 class ReplayPath:
-    """A file location inside a replay, never on the developer's machine.
-
-    `rel` is relative, normalised, non-empty and has no `..` part. Every
-    construction path enforces it, so a path built anywhere cannot leave its
-    root.
-    """
-
+    """Normalized relative file path under a replay root."""
     root: Root
     rel: PurePosixPath
 
     def __post_init__(self) -> None:
-        _require_inside(self.rel)
+        _check_rel(self.root, self.rel)
 
     def __str__(self) -> str:
-        """The path as a case file writes it."""
         return ROOT_PREFIX[self.root] + self.rel.as_posix()
 
 
 @dataclass(frozen=True)
 class SourcePath:
-    """A file on the developer's machine that `[replay] include` copies into the replay.
-
-    Root is PROJECT (relative to the repository) or HOME (`~/...`). It is
-    copied to the same relative place under the matching replay root.
-    """
-
+    """Host file under project or home copied into the replay via `[replay].include`."""
     root: Literal[Root.PROJECT, Root.HOME]
     rel: PurePosixPath
 
     def __post_init__(self) -> None:
-        _require_inside(self.rel)
         if self.root not in (Root.PROJECT, Root.HOME):
             raise ValueError(f"an include is in the project or the home, not the {self.root} directory")
+        _check_rel(self.root, self.rel)
 
-
-# Actions. One per case. Agent-neutral: adapters map each to their own tool.
-# ACTIONS is the single list. The case-file keys derive from it.
-# A run accepts a case when the self-check covers it, not because the case is in this list.
+    def __str__(self) -> str:
+        return ROOT_PREFIX[self.root] + self.rel.as_posix()
 
 
 @dataclass(frozen=True)
 class Shell:
     KEY: ClassVar[Literal["shell"]] = "shell"
-    command: str
-    """As written. `{project}` and `{outside}` are substituted per replay by Workspace.render."""
+    command: str  # `{project}`, `{home}`, and `{outside}` are substituted per replay.
 
 
 @dataclass(frozen=True)
@@ -123,7 +102,6 @@ class Write:
 class Edit:
     KEY: ClassVar[Literal["edit"]] = "edit"
     path: ReplayPath
-    """The replay guarantees this file exists before the agent starts. The adapter picks the edit."""
 
 
 @dataclass(frozen=True)
@@ -139,19 +117,19 @@ class McpCall:
     tool: str
     input: Mapping[str, FrozenJSON]
 
+    def __post_init__(self) -> None:
+        if not isinstance(self.input, MappingProxyType):
+            object.__setattr__(self, "input", MappingProxyType(dict(self.input)))
+
 
 Action: TypeAlias = Shell | Read | Write | Edit | Fetch | McpCall
 ACTIONS: tuple[type[Action], ...] = (Shell, Read, Write, Edit, Fetch, McpCall)
 ActionKind = Literal["shell", "read", "write", "edit", "fetch", "mcp"]
 
 
-# Expectations. A union, so "effects on an ask" cannot be represented.
-
-
 @dataclass(frozen=True)
 class Effects:
-    """What an allowed call must have done. At least one field is set."""
-
+    """Post-call assertions for an allowed case; at least one field must be set."""
     present: tuple[ReplayPath, ...] = ()
     absent: tuple[ReplayPath, ...] = ()
     ok: bool | None = None
@@ -160,6 +138,19 @@ class Effects:
     def __post_init__(self) -> None:
         if not self.present and not self.absent and self.ok is None and self.output is None:
             raise ValueError("effects that check nothing")
+        if self.ok is not None and not isinstance(self.ok, bool):
+            raise ValueError(f"effects ok must be a bool or None, not {type(self.ok).__name__}")
+        if self.output == "":
+            raise ValueError("effects output must not be empty")
+        present_set = set(self.present)
+        if len(present_set) != len(self.present):
+            raise ValueError("duplicate path in effects present")
+        absent_set = set(self.absent)
+        if len(absent_set) != len(self.absent):
+            raise ValueError("duplicate path in effects absent")
+        if overlap := present_set & absent_set:
+            names = ", ".join(str(path) for path in self.present if path in overlap)
+            raise ValueError(f"effects present and absent overlap: {names}")
 
 
 @dataclass(frozen=True)
@@ -186,21 +177,19 @@ Expectation: TypeAlias = ExpectAllow | ExpectAsk | ExpectDeny
 
 @dataclass(frozen=True)
 class ReplaySettings:
-    """The `[replay]` and `[fixtures]` tables of one case file, shared by its cases."""
-
+    """`[replay]` and `[fixtures]` settings shared by a file's cases."""
     layers: frozenset[Layer]
     mode: str
-    """Agent-neutral name of the mode the replay starts in, such as "default" or "accept-edits".
-    The plan checks it against the agent's self-check."""
     include: tuple[SourcePath, ...]
     fixtures: Mapping[ReplayPath, str]
     mode_from_config: bool = False
-    """True when the case file names no mode. The agent then starts in the mode its own
-    configuration asks for, and `mode` is that mode once the run has asked the adapter."""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.fixtures, MappingProxyType):
+            object.__setattr__(self, "fixtures", MappingProxyType(dict(self.fixtures)))
 
 
 CaseId = NewType("CaseId", str)
-"""`<file relative to the project>::<name>`. Unique across a run; what the CLI accepts and the reports print."""
 
 
 @dataclass(frozen=True)
@@ -212,7 +201,6 @@ class Case:
     expect: Expectation
     replay: ReplaySettings
     list_name: str | None = None
-    """The name a list of actions was expanded from. None when the case was not a list."""
 
     @property
     def kind(self) -> ActionKind:
@@ -220,16 +208,10 @@ class Case:
 
     @property
     def checks_effects(self) -> bool:
-        """True when the case says what an allowed call must have done. Derived, never set."""
         return isinstance(self.expect, ExpectAllow) and self.expect.effects is not None
 
 
-# What the agent did, as an adapter read it.
-
-
 class UnseenReason(StrEnum):
-    """Why a call could not be observed. Stable codes; consumers of a report branch on them."""
-
     NO_REQUESTS = "no-requests"
     AGENT_EXITED = "agent-exited"
     TIMEOUT = "timeout"
@@ -254,8 +236,6 @@ class HookRun:
 
 @dataclass(frozen=True)
 class ToolResult:
-    """The result of a call that really executed. Absent for a held shell command."""
-
     ok: bool
     text: str
 
@@ -264,11 +244,8 @@ class ToolResult:
 class Seen:
     decision: Decision
     by: Mechanism | None
-    """None when the agent did not say what decided."""
     detail: str | None
-    """What the agent said about a call it did not run, for people."""
     hooks: tuple[HookRun, ...]
-    """Hook commands that ran during the replay, with their exit codes."""
     result: ToolResult | None
 
 
@@ -279,9 +256,6 @@ class Unseen:
 
 
 Reading: TypeAlias = Seen | Unseen
-
-
-# Verdicts. A union, so a failure always carries its mismatches and a pass never does.
 
 
 @dataclass(frozen=True)
@@ -303,7 +277,6 @@ class Failed:
     case: Case
     reading: Seen
     mismatches: tuple[Mismatch, ...]
-    """Never empty."""
     seconds: float
 
     def __post_init__(self) -> None:
@@ -323,17 +296,14 @@ class Unknown:
 Verdict: TypeAlias = Passed | Failed | Unknown
 
 
-# The run as a whole.
-
-
 @dataclass(frozen=True)
 class Containment:
-    """Whether everything a run starts lives inside the namespace, cut off from the network and the real home.
-
-    Truthy when it does. Otherwise `reason` says why the namespace is not in use.
-    """
-
+    """Truthy when isolated in a namespace; otherwise `reason` explains why not."""
     reason: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.reason == "":
+            raise ValueError("containment reason must not be empty")
 
     def __bool__(self) -> bool:
         return self.reason is None
@@ -345,19 +315,16 @@ NOT_ENTERED = Containment("the namespace was not entered")
 
 @dataclass(frozen=True)
 class Host:
-    """The developer's machine as constare found it at startup. Read once at the CLI boundary.
-
-    `env` is constare's own environment. Adapters may read config locations
-    from it. It is never passed to an agent process.
-    """
-
+    """Host snapshot read at CLI startup. `env` is never passed into an agent process."""
     project: Path
     home: Path
     env: Mapping[str, str]
     path: str
-    """The only value a replay inherits: the PATH the agent and its hooks run with."""
     contained: Containment = NOT_ENTERED
-    """Set at the CLI boundary, which is where the namespace is entered."""
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.env, MappingProxyType):
+            object.__setattr__(self, "env", MappingProxyType(dict(self.env)))
 
 
 @dataclass(frozen=True)
@@ -369,16 +336,12 @@ class AgentInfo:
 
 @dataclass(frozen=True)
 class Note:
-    """Something the developer should know that does not change any verdict."""
-
     file: str
     text: str
 
 
 @dataclass(frozen=True)
 class Problem:
-    """Something that stops the run before anything is judged."""
-
     where: str
     text: str
 
@@ -387,6 +350,10 @@ class Problem:
 class SelfCheck:
     probes: int
     failures: tuple[Failed | Unknown, ...]
+
+    def __post_init__(self) -> None:
+        if self.probes < 0:
+            raise ValueError(f"self-check probes must not be negative: {self.probes}")
 
     @property
     def passed(self) -> bool:
@@ -408,10 +375,8 @@ class Report:
     selfcheck: SelfCheck
     notes: tuple[Note, ...]
     verdicts: tuple[Verdict, ...]
-    """In file order, then case order, whatever order the replays finished in."""
     seconds: float
     kept: Path | None = None
-    """The directory that holds every replay of this run, when the caller asked to keep them."""
     contained: Containment = NOT_ENTERED
 
     @property
@@ -425,16 +390,12 @@ class Report:
 
 @dataclass(frozen=True)
 class NotRun:
-    """Nothing was judged. Always exit code 3."""
-
     constare: str
     agent: AgentInfo | None
     project: Path
     problems: tuple[Problem, ...]
     selfcheck: SelfCheck | None
-    """Set when the self-check ran and failed; None when the run stopped earlier."""
     kept: Path | None = None
-    """The directory that holds the self-check's replays, when the caller asked to keep them."""
 
     exit_code: ClassVar[ExitCode] = ExitCode.NOT_RUN
 

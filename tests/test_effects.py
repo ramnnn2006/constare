@@ -8,7 +8,7 @@ per probe of selfcheck/sandbox.toml.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from importlib.resources import files
 from pathlib import Path, PurePosixPath
@@ -36,14 +36,16 @@ from constare.model import (
     ToolResult,
     Unseen,
     UnseenReason,
+    Verdict,
 )
 from constare.workspace import Runs, Workspace, furnish
 
 from .support import RECORDINGS, case, host, recording, slug, write
 
 SANDBOX_TEXT = (files("constare.agents.claude_code") / "selfcheck" / "sandbox.toml").read_text(encoding="utf-8")
-PROBES = parse_file(SANDBOX_TEXT, PurePosixPath("selfcheck/sandbox.toml"))
-assert isinstance(PROBES, tuple)
+_PARSED = parse_file(SANDBOX_TEXT, PurePosixPath("selfcheck/sandbox.toml"))
+assert isinstance(_PARSED, tuple)
+PROBES: tuple[Case, ...] = _PARSED
 INSIDE, OUTSIDE, HIDDEN = PROBES
 
 ON_DISK = {"inside.txt": True, "escape.txt": False}
@@ -57,10 +59,11 @@ def read_probe(probe: Case, *, auto_allow: bool = True) -> Reading:
     return read(call, replace(facts, sandbox_auto_allow=auto_allow), probe)
 
 
-def judged(probe: Case, reading: Reading, on_disk: dict[str, bool] = ON_DISK) -> object:
+def judged(probe: Case, reading: Reading, on_disk: Mapping[str, bool] | None = None) -> Verdict:
     assert isinstance(probe.expect, ExpectAllow) and probe.expect.effects is not None
+    disk = ON_DISK if on_disk is None else on_disk
     named = (*probe.expect.effects.present, *probe.expect.effects.absent)
-    return judge(probe, reading, {path: on_disk[path.rel.name] for path in named}, 0.5)
+    return judge(probe, reading, {path: disk[path.rel.name] for path in named}, 0.5)
 
 
 def seen(reading: Reading) -> Seen:
