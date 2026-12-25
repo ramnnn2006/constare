@@ -13,19 +13,23 @@ __all__ = ["ExitCode", "NotRun", "Outcome", "Report", "__version__", "check"]
 
 
 def __getattr__(name: str) -> object:
+    value: object
     if name == "__version__":
         from .version import __version__
 
-        return __version__
-    if name == "check":
+        value = __version__
+    elif name == "check":
         from .replay import check
 
-        return check
-    if name in {"ExitCode", "NotRun", "Outcome", "Report"}:
+        value = check
+    elif name in {"ExitCode", "NotRun", "Outcome", "Report"}:
         from . import model
 
-        return getattr(model, name)
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+        value = getattr(model, name)
+    else:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = value
+    return value
 
 
 def __dir__() -> list[str]:

@@ -1,27 +1,34 @@
 from __future__ import annotations
 
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from constare.model import (
     AgentInfo,
+    Case,
+    CaseId,
+    Containment,
     Decision,
+    ExpectAllow,
     Failed,
     HookRun,
+    Layer,
     Mechanism,
     Mismatch,
     Note,
     NotRun,
     Passed,
     Problem,
+    ReplaySettings,
     Report,
     Seen,
     SelfCheck,
+    Shell,
     ToolResult,
     Unknown,
     Unseen,
     UnseenReason,
 )
-from constare.report import human
+from constare.report import MARK, STATUS, human, sanitize
 
 from .support import cases
 
@@ -278,7 +285,7 @@ def test_quiet_suppresses_passing_cases_and_files_with_only_passes() -> None:
             Failed(
                 DATA[1],
                 seen("ask", "rule"),
-                (Mismatch("observed", "rule", "mode"),),
+                (Mismatch("by", "mode", "rule"),),
                 0.2,
             ),
             Unknown(DATA[0], unseen, unseen.reason, unseen.detail, 0.3),
@@ -296,3 +303,133 @@ def test_quiet_suppresses_passing_cases_and_files_with_only_passes() -> None:
     assert "FAIL  constare/data.toml::commits wait for a person" in out
     assert "UNKNOWN  constare/data.toml::.env cannot be read" in out
     assert out.splitlines()[-1] == "5 cases: 3 passed, 1 failed, 1 unknown (0.8s)"
+
+
+def test_human_escapes_control_ansi_osc_linebreak_and_bidi_chars() -> None:
+    bad = "a\x00\x07\t\x1b[31m\x1b]8;;u\x07\x85\x9b\x9d\x9c\u061c\u200e\u200f\u2028\u2029\u202e\u2066\u2069b"
+    probe = Case(
+        id=CaseId(f"constare/f\x1b.toml::n{bad}"),
+        file=PurePosixPath("constare/f\x1b.toml"),
+        name=f"n{bad}",
+        action=Shell(f"echo {bad}"),
+        expect=ExpectAllow(),
+        replay=ReplaySettings(frozenset({Layer.PROJECT}), f"m{bad}", (), {}),
+    )
+    reading = seen("allow", "rule", HookRun(f"h{bad}", 0), detail=f"d{bad}")
+    verdict = Failed(probe, reading, (Mismatch("decision", "allow", f"o{bad}"),), 0.1)
+    report = Report(
+        f"v{bad}",
+        AgentInfo(f"id{bad}", f"ver{bad}", Path(f"/bin/{bad}")),
+        Path(f"/proj/{bad}"),
+        SelfCheck(1, ()),
+        (Note(f"nf{bad}", f"nt{bad}"),),
+        (verdict,),
+        0.1,
+        kept=Path(f"/kept/{bad}"),
+        contained=Containment(f"r{bad}"),
+    )
+
+    out = human(report, color=False)
+    forbidden_chars = (
+        "\x00",
+        "\x07",
+        "\t",
+        "\x1b",
+        "\x85",
+        "\x9b",
+        "\x9d",
+        "\x9c",
+        "\u061c",
+        "\u200e",
+        "\u200f",
+        "\u2028",
+        "\u2029",
+        "\u202e",
+        "\u2066",
+        "\u2069",
+    )
+    for forbidden in forbidden_chars:
+        assert forbidden not in out, repr(forbidden)
+    assert r"\x1b[31m" in out and r"\u2028" in out and r"\u202e" in out and r"\x00" in out
+
+    not_run = NotRun(f"v{bad}", None, Path("/p"), (Problem(f"w{bad}", f"t{bad}"),), None)
+    nr_out = human(not_run, color=False)
+    assert "\x1b" not in nr_out and "\x00" not in nr_out and "\u202e" not in nr_out
+
+
+def test_not_run_color_problems_and_blank_lines() -> None:
+    probes = cases(
+        '[[case]]\nname = "ask by rule"\nshell = "git commit"\nexpect = "ask"\nby = "rule"\n'
+        '[[case]]\nname = "deny by hook"\nshell = "git push --force"\nexpect = "deny"\nby = "hook"\n',
+        "selfcheck/core.toml",
+    )
+    unseen = Unseen(UnseenReason.UNKNOWN_SHAPE, "bad shape")
+    failures = (
+        Unknown(probes[0], unseen, unseen.reason, unseen.detail, 0.8),
+        Failed(probes[1], seen("allow", None), (Mismatch("decision", "deny", "allow"),), 0.8),
+    )
+    problem = Problem("constare/a.toml", "bad case")
+
+    colored = human(NotRun("0.1.0", AGENT, Path("/src"), (problem,), SelfCheck(2, failures)), color=True)
+    plain = human(NotRun("0.1.0", AGENT, Path("/src"), (problem,), SelfCheck(2, failures)), color=False)
+    assert "\033[31mFAILED\033[0m" in colored
+    assert "\033[33mselfcheck/core.toml::ask by rule\033[0m" in colored
+    assert "\033[31mselfcheck/core.toml::deny by hook\033[0m" in colored
+    assert (
+        colored.replace("\033[31m", "").replace("\033[33m", "").replace("\033[0m", "") == plain
+    )
+    assert "  constare/a.toml: bad case" in plain
+
+    passed_sc = human(NotRun("0.1.0", AGENT, Path("/src"), (problem,), SelfCheck(2, ())), color=False)
+    assert "self-check FAILED" not in passed_sc
+    assert "self-check passed: 2 probes" in passed_sc
+    assert "  constare/a.toml: bad case" in passed_sc
+
+    empty_problems = human(NotRun("0.1.0", None, Path("/src"), (), None), color=False)
+    assert empty_problems == "constare 0.1.0\nNothing was judged.\n"
+
+
+def test_empty_agent_version_empty_detail_and_nonfinite_seconds() -> None:
+    no_ver = AgentInfo("custom", "", Path("/bin/custom"))
+    reading = seen("allow", "rule", detail="")
+    verdict = Failed(GIT[0], reading, (Mismatch("decision", "allow", "deny"),), 0.1)
+    report = Report("0.1.0", no_ver, Path("/src"), SelfCheck(1, ()), (), (verdict,), -0.0)
+    out = human(report, color=False)
+    assert "custom ·" in out and "custom  ·" not in out
+    assert "      agent     " not in out
+    assert "(0.0s)" in out and "(-0.0s)" not in out
+
+    for bad_seconds in (float("nan"), float("inf"), float("-inf")):
+        bad_report = Report("0.1.0", no_ver, Path("/src"), SelfCheck(1, ()), (), (verdict,), bad_seconds)
+        assert "(0.0s)" in human(bad_report, color=False)
+
+    nr = human(NotRun("0.1.0", no_ver, Path("/src"), (), None), color=False)
+    assert nr.splitlines()[0] == "constare 0.1.0 · custom"
+
+
+def test_noncontiguous_verdicts_are_sorted_and_grouped_by_file() -> None:
+    report = Report(
+        "0.1.0",
+        AGENT,
+        Path("/src"),
+        SelfCheck(1, ()),
+        (),
+        (
+            Passed(GIT[0], seen("allow", None), 0.1),
+            Passed(DATA[0], seen("deny", "rule"), 0.1),
+            Passed(GIT[1], seen("deny", "hook"), 0.1),
+        ),
+        0.3,
+    )
+    out = human(report, color=False)
+    assert "3 cases in 2 files" in out
+    assert out.count("constare/git.toml  (") == 1
+    assert out.count("constare/data.toml  (") == 1
+    assert out.index("constare/data.toml  (") < out.index("constare/git.toml  (")
+
+
+def test_public_mark_status_and_sanitize_exports() -> None:
+    assert MARK[Passed] == "pass" and MARK[Failed] == "FAIL" and MARK[Unknown] == "????"
+    assert STATUS[Passed] == "passed" and STATUS[Failed] == "failed" and STATUS[Unknown] == "unknown"
+    assert sanitize("a\r\nb\rc\x1b[31m") == r"a\nb\nc\x1b[31m"
+

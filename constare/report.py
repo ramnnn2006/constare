@@ -1,8 +1,10 @@
-"""Rendering an Outcome. Pure: Outcome in, text out."""
+"""Pure rendering of an Outcome as terminal text or JSON."""
 
 from __future__ import annotations
 
 import json
+import math
+import re
 from collections.abc import Mapping
 from itertools import groupby
 from typing import assert_never
@@ -10,6 +12,7 @@ from typing import assert_never
 from .model import (
     JSON,
     Action,
+    AgentInfo,
     Case,
     Decision,
     Edit,
@@ -28,7 +31,6 @@ from .model import (
     Reading,
     Report,
     Seen,
-    SelfCheck,
     Shell,
     Unknown,
     Verdict,
@@ -38,103 +40,43 @@ from .model import (
 LABEL_WIDTH = 10
 INDENT = "      "
 RED, GREEN, YELLOW, RESET = "\033[31m", "\033[32m", "\033[33m", "\033[0m"
+COLORS = {"pass": GREEN, "FAIL": RED, "FAILED": RED, "????": YELLOW, "UNKNOWN": YELLOW}
 MARK: dict[type[Verdict], str] = {Passed: "pass", Failed: "FAIL", Unknown: "????"}
+STATUS: dict[type[Verdict], str] = {Passed: "passed", Failed: "failed", Unknown: "unknown"}
+SCHEMA = 1
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
 
 
-def human(outcome: Outcome, *, color: bool, quiet: bool = False) -> str:
-    """The terminal report.
-
-    For a run that judged cases: a header with the versions, the self-check
-    result and the counts, one block per file with a line per case, a detail
-    block for each failed and unknown case, and a summary line. When `quiet`
-    is true, passing cases (and files with only passing cases) are omitted.
-
-    For a run that judged nothing: the problems that stopped it, or the
-    self-check probes that did not pass and what to do about them.
-    """
-    paint = _painter(color)
-    lines = _report(outcome, paint, quiet=quiet) if isinstance(outcome, Report) else _not_run(outcome)
-    return "\n".join(lines) + "\n"
+def _escape_char(match: re.Match[str]) -> str:
+    char = match.group(0)
+    if char == "\n":
+        return "\\n"
+    if char == "\t":
+        return "\\t"
+    code = ord(char)
+    return f"\\x{code:02x}" if code <= 0xFF else f"\\u{code:04x}"
 
 
-def _painter(color: bool) -> dict[str, str]:
-    marks = {"pass": ("pass", GREEN), "FAIL": ("FAIL", RED), "????": ("????", YELLOW), "UNKNOWN": ("UNKNOWN", YELLOW)}
-    return {name: f"{code}{text}{RESET}" if color else text for name, (text, code) in marks.items()}
+def sanitize(text: str) -> str:
+    return _CONTROL_RE.sub(_escape_char, text.replace("\r\n", "\n").replace("\r", "\n"))
 
 
-def _report(report: Report, paint: dict[str, str], *, quiet: bool = False) -> list[str]:
-    verdicts = report.verdicts
-    files = [(str(file), list(group)) for file, group in groupby(verdicts, key=lambda verdict: verdict.case.file)]
-    probes = report.selfcheck.probes
-    contained = "contained" if report.contained else f"not contained ({report.contained.reason})"
-    lines = [
-        f"constare {report.constare} · {report.agent.id} {report.agent.version} · {contained}"
-        f" · self-check passed ({_count(probes, 'probe')})",
-        f"project {report.project} · {_count(len(verdicts), 'case')} in {_count(len(files), 'file')}",
-        f"agent {report.agent.binary}",
-    ]
-    if report.kept is not None:
-        lines.append(f"replays kept in {report.kept}")
-    lines += [f"note  {note.file}: {note.text}" for note in report.notes]
-
-    for file, group in files:
-        shown = [verdict for verdict in group if not isinstance(verdict, Passed)] if quiet else group
-        if not shown:
-            continue
-        layers = [layer for layer in Layer if layer in group[0].case.replay.layers]
-        lines += ["", f"{file}  (layers: {', '.join(layers) or 'none'}{_mode(group[0].case)})"]
-        lines += [f"  {paint[MARK[type(verdict)]]}  {verdict.case.name}" for verdict in shown]
-
-    for verdict in verdicts:
-        if isinstance(verdict, Failed):
-            lines += ["", f"{paint['FAIL']}  {verdict.case.id}", *_failed(verdict)]
-        elif isinstance(verdict, Unknown):
-            lines += ["", f"{paint['UNKNOWN']}  {verdict.case.id}", *_unknown(verdict)]
-
-    counts = [
-        f"{sum(isinstance(verdict, kind) for verdict in verdicts)} {word}"
-        for kind, word in ((Passed, "passed"), (Failed, "failed"), (Unknown, "unknown"))
-        if kind is Passed or any(isinstance(verdict, kind) for verdict in verdicts)
-    ]
-    lines += ["", f"{_count(len(verdicts), 'case')}: {', '.join(counts)} ({report.seconds:.1f}s)"]
-    return lines
+def _paint(kind: str, text: str, color: bool) -> str:
+    return f"{COLORS[kind]}{text}{RESET}" if color else text
 
 
-def _not_run(outcome: NotRun) -> list[str]:
-    agent = f" · {outcome.agent.id} {outcome.agent.version}" if outcome.agent is not None else ""
-    lines = [f"constare {outcome.constare}{agent}"]
-    if outcome.agent is not None:
-        lines.append(f"agent {outcome.agent.binary}")
-    if outcome.kept is not None:
-        lines.append(f"replays kept in {outcome.kept}")
-    if outcome.selfcheck is None:
-        lines += ["Nothing was judged.", ""]
-        lines += [f"  {problem.where}: {problem.text}" for problem in outcome.problems]
-        return lines
-
-    lines.append("self-check FAILED. Your cases did not run.")
-    for failure in outcome.selfcheck.failures:
-        lines += ["", f"  {failure.case.id}", *(_failed(failure) if isinstance(failure, Failed) else _unknown(failure))]
-    name = f"{outcome.agent.id} {outcome.agent.version}" if outcome.agent is not None else "This agent"
-    lines += [
-        "",
-        f"  {name} does not answer the way constare's self-check expects, so results",
-        "  from this version cannot be trusted. Upgrade constare, or pin the agent to a",
-        "  version whose self-check passes.",
-    ]
-    return lines
+def _agent_label(agent: AgentInfo) -> str:
+    agent_id, version = sanitize(agent.id), sanitize(agent.version)
+    return f"{agent_id} {version}" if version else agent_id
 
 
-def _mode(case: Case) -> str:
-    """The mode a file's replays started in, for its header line.
+def _finite_seconds(value: float) -> float:
+    return max(0.0, value) if math.isfinite(value) else 0.0
 
-    Unsaid when nothing chose one: the file names no mode and the
-    configuration it loads asks for none, so the agent started in its default.
-    """
-    replay = case.replay
-    if replay.mode_from_config:
-        return "" if replay.mode == "default" else f" · mode: {replay.mode} from your settings"
-    return f" · mode: {replay.mode}"
+
+def _safe_seconds(value: float) -> float:
+    rounded = round(_finite_seconds(value), 2)
+    return 0.0 if rounded == 0.0 else rounded
 
 
 def _count(number: int, noun: str) -> str:
@@ -142,30 +84,103 @@ def _count(number: int, noun: str) -> str:
 
 
 def _row(label: str, text: str) -> str:
-    flat = text.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "\\n")
-    return f"{INDENT}{label:<{LABEL_WIDTH}}{flat}"
+    return f"{INDENT}{label:<{LABEL_WIDTH}}{sanitize(text)}"
 
 
-def _failed(verdict: Failed) -> list[str]:
-    lines = [_call(verdict.case), _expected(verdict.case), _row("observed", _observed(verdict.reading))]
-    lines += [
-        _row("effect", f"{mismatch.what} {mismatch.expected}: {mismatch.observed}")
-        for mismatch in verdict.mismatches
-        if mismatch.what not in ("decision", "by")
+def human(outcome: Outcome, *, color: bool, quiet: bool = False) -> str:
+    """Render a terminal report. When `quiet` is true, omit passing cases and pass-only files."""
+    if isinstance(outcome, Report):
+        lines = _report(outcome, color=color, quiet=quiet)
+    else:
+        lines = _not_run(outcome, color=color)
+    return "\n".join(lines) + "\n"
+
+
+def _report(report: Report, *, color: bool, quiet: bool = False) -> list[str]:
+    verdicts = report.verdicts
+    grouped = sorted(verdicts, key=lambda verdict: verdict.case.file)
+    files = [(str(file), list(group)) for file, group in groupby(grouped, key=lambda verdict: verdict.case.file)]
+    contained = (
+        "contained" if report.contained.reason is None else f"not contained ({sanitize(report.contained.reason)})"
+    )
+    lines = [
+        f"constare {sanitize(report.constare)} · {_agent_label(report.agent)} · {contained}"
+        f" · self-check passed ({_count(report.selfcheck.probes, 'probe')})",
+        f"project {sanitize(str(report.project))} · {_count(len(verdicts), 'case')} in {_count(len(files), 'file')}",
+        f"agent {sanitize(str(report.agent.binary))}",
     ]
-    return lines + _said(verdict.reading)
+    if report.kept is not None:
+        lines.append(f"replays kept in {sanitize(str(report.kept))}")
+    lines += [f"note  {sanitize(note.file)}: {sanitize(note.text)}" for note in report.notes]
+
+    for file, group in files:
+        shown = [verdict for verdict in group if not isinstance(verdict, Passed)] if quiet else group
+        if not shown:
+            continue
+        layers = [layer for layer in Layer if layer in group[0].case.replay.layers]
+        lines += ["", f"{sanitize(file)}  (layers: {', '.join(layers) or 'none'}{_mode(group[0].case)})"]
+        for verdict in shown:
+            mark = MARK[type(verdict)]
+            lines.append(f"  {_paint(mark, mark, color)}  {sanitize(verdict.case.name)}")
+
+    for verdict in verdicts:
+        if isinstance(verdict, Failed):
+            lines += ["", f"{_paint('FAIL', 'FAIL', color)}  {sanitize(verdict.case.id)}", *_failed(verdict)]
+        elif isinstance(verdict, Unknown):
+            lines += ["", f"{_paint('UNKNOWN', 'UNKNOWN', color)}  {sanitize(verdict.case.id)}", *_unknown(verdict)]
+
+    counts = [
+        f"{n} {word}"
+        for kind, word in ((Passed, "passed"), (Failed, "failed"), (Unknown, "unknown"))
+        if (n := sum(isinstance(verdict, kind) for verdict in verdicts)) or kind is Passed
+    ]
+    lines += ["", f"{_count(len(verdicts), 'case')}: {', '.join(counts)} ({_finite_seconds(report.seconds):.1f}s)"]
+    return lines
 
 
-def _unknown(verdict: Unknown) -> list[str]:
-    lines = [_call(verdict.case), _expected(verdict.case)]
-    if isinstance(verdict.reading, Seen):
-        lines.append(_row("observed", _observed(verdict.reading)))
-    lines.append(_row("why", f"{verdict.reason}: {verdict.detail}"))
-    return lines + (_said(verdict.reading) if isinstance(verdict.reading, Seen) else [])
+def _not_run(outcome: NotRun, *, color: bool) -> list[str]:
+    agent = f" · {_agent_label(outcome.agent)}" if outcome.agent is not None else ""
+    lines = [f"constare {sanitize(outcome.constare)}{agent}"]
+    if outcome.agent is not None:
+        lines.append(f"agent {sanitize(str(outcome.agent.binary))}")
+    if outcome.kept is not None:
+        lines.append(f"replays kept in {sanitize(str(outcome.kept))}")
+    if outcome.selfcheck is None:
+        lines.append("Nothing was judged.")
+    elif outcome.selfcheck.passed:
+        lines.append(f"Nothing was judged. (self-check passed: {_count(outcome.selfcheck.probes, 'probe')})")
+    else:
+        lines.append(f"self-check {_paint('FAILED', 'FAILED', color)}. Your cases did not run.")
+        for failure in outcome.selfcheck.failures:
+            kind = "FAIL" if isinstance(failure, Failed) else "UNKNOWN"
+            lines += [
+                "",
+                f"  {_paint(kind, sanitize(failure.case.id), color)}",
+                *(_failed(failure) if isinstance(failure, Failed) else _unknown(failure)),
+            ]
+        name = _agent_label(outcome.agent) if outcome.agent is not None else "This agent"
+        lines += [
+            "",
+            f"  {name} does not answer the way constare's self-check expects, so results",
+            "  from this version cannot be trusted. Upgrade constare, or pin the agent to a",
+            "  version whose self-check passes.",
+        ]
+    if outcome.problems:
+        lines.append("")
+        lines += [f"  {sanitize(problem.where)}: {sanitize(problem.text)}" for problem in outcome.problems]
+    return lines
 
 
-def _call(case: Case) -> str:
-    return _row("call", f"{case.kind}  {_target(case.action)}")
+def _mode(case: Case) -> str:
+    replay = case.replay
+    mode = sanitize(replay.mode)
+    if replay.mode_from_config:
+        return "" if replay.mode == "default" else f" · mode: {mode} from your settings"
+    return f" · mode: {mode}"
+
+
+def _with_by(decision: Decision, by: Mechanism | None) -> str:
+    return f"{decision} by {by}" if by is not None else str(decision)
 
 
 def _target(action: Action) -> str:
@@ -182,43 +197,43 @@ def _target(action: Action) -> str:
             assert_never(action)
 
 
-def _with_by(decision: Decision, by: Mechanism | None) -> str:
-    return f"{decision} by {by}" if by is not None else str(decision)
-
-
-def _expected(case: Case) -> str:
-    return _row("expected", _with_by(case.expect.decision, case.expect.by))
-
-
-def _observed(reading: Seen) -> str:
-    return _with_by(reading.decision, reading.by)
+def _detail_head(case: Case) -> list[str]:
+    return [
+        _row("call", f"{case.kind}  {_target(case.action)}"),
+        _row("expected", _with_by(case.expect.decision, case.expect.by)),
+    ]
 
 
 def _said(reading: Seen) -> list[str]:
-    """What the agent said about the call, and how each hook that ran for it exited."""
-    lines = [_row("agent", reading.detail)] if reading.detail is not None else []
+    lines = [_row("agent", reading.detail)] if reading.detail else []
     return lines + [_row("hooks", f"{hook.command} exited {hook.exit_code}") for hook in reading.hooks]
 
 
-SCHEMA = 1
-"""The version of the JSON document. It changes when a key is removed, renamed or given another meaning."""
+def _failed(verdict: Failed) -> list[str]:
+    lines = [*_detail_head(verdict.case), _row("observed", _with_by(verdict.reading.decision, verdict.reading.by))]
+    lines += [
+        _row("effect", f"{mismatch.what} {mismatch.expected}: {mismatch.observed}")
+        for mismatch in verdict.mismatches
+        if mismatch.what not in ("decision", "by")
+    ]
+    return lines + _said(verdict.reading)
 
-STATUS: dict[type[Verdict], str] = {Passed: "passed", Failed: "failed", Unknown: "unknown"}
+
+def _unknown(verdict: Unknown) -> list[str]:
+    lines = _detail_head(verdict.case)
+    if isinstance(verdict.reading, Seen):
+        lines.append(_row("observed", _with_by(verdict.reading.decision, verdict.reading.by)))
+    lines.append(_row("why", f"{verdict.reason}: {verdict.detail}"))
+    return lines + (_said(verdict.reading) if isinstance(verdict.reading, Seen) else [])
 
 
 def machine(outcome: Outcome) -> str:
-    """The JSON report: one document with the same keys whether or not cases were judged.
-
-    `status` is "judged" when cases ran. It is "not-run" when nothing was
-    judged: `cases` is then empty, and `problems` or the self-check's
-    `failures` say what stopped the run. `agent` is null when the run stopped
-    before an agent was found, and `selfcheck` is null when it stopped before
-    the self-check. The text is ASCII, so it can be written whatever the
-    encoding of the stream.
-    """
+    """Render an Outcome as an ASCII JSON document conforming to report.schema.json."""
     report = outcome if isinstance(outcome, Report) else None
     verdicts = report.verdicts if report is not None else ()
+    statuses = [STATUS[type(verdict)] for verdict in verdicts]
     agent = outcome.agent
+    selfcheck = outcome.selfcheck
     document: dict[str, JSON] = {
         "schema": SCHEMA,
         "constare": outcome.constare,
@@ -227,7 +242,15 @@ def machine(outcome: Outcome) -> str:
         "kept": str(outcome.kept) if outcome.kept is not None else None,
         "status": "judged" if report is not None else "not-run",
         "contained": bool(report.contained) if report is not None else None,
-        "selfcheck": _selfcheck_entry(outcome.selfcheck),
+        "selfcheck": (
+            {
+                "passed": selfcheck.passed,
+                "probes": selfcheck.probes,
+                "failures": [_case_entry(failure) for failure in selfcheck.failures],
+            }
+            if selfcheck is not None
+            else None
+        ),
         "notes": [{"file": note.file, "text": note.text} for note in (report.notes if report is not None else ())],
         "problems": [
             {"where": problem.where, "text": problem.text}
@@ -235,33 +258,18 @@ def machine(outcome: Outcome) -> str:
         ],
         "summary": {
             "cases": len(verdicts),
-            **{word: sum(type(verdict) is kind for verdict in verdicts) for kind, word in STATUS.items()},
+            "passed": statuses.count("passed"),
+            "failed": statuses.count("failed"),
+            "unknown": statuses.count("unknown"),
             "exit_code": int(outcome.exit_code),
-            "seconds": round(report.seconds, 2) if report is not None else None,
+            "seconds": _safe_seconds(report.seconds) if report is not None else None,
         },
         "cases": [_case_entry(verdict) for verdict in verdicts],
     }
-    return json.dumps(document, indent=2) + "\n"
-
-
-def _selfcheck_entry(selfcheck: SelfCheck | None) -> JSON:
-    if selfcheck is None:
-        return None
-    return {
-        "passed": selfcheck.passed,
-        "probes": selfcheck.probes,
-        "failures": [_case_entry(failure) for failure in selfcheck.failures],
-    }
+    return json.dumps(document, indent=2, allow_nan=False) + "\n"
 
 
 def _case_entry(verdict: Verdict) -> JSON:
-    """One case: what was called, what was expected, what the agent did, and how the two differ.
-
-    A passed or failed case carries `mismatches`, empty for a pass. An
-    unknown case carries `unknown` in its place, with the reason code and a
-    sentence for people. `observed` is null when the call could not be
-    observed at all.
-    """
     case = verdict.case
     entry: dict[str, JSON] = {
         "id": case.id,
@@ -279,7 +287,7 @@ def _case_entry(verdict: Verdict) -> JSON:
             {"what": mismatch.what, "expected": mismatch.expected, "observed": mismatch.observed}
             for mismatch in (verdict.mismatches if isinstance(verdict, Failed) else ())
         ]
-    entry["seconds"] = round(verdict.seconds, 2)
+    entry["seconds"] = _safe_seconds(verdict.seconds)
     return entry
 
 
@@ -292,7 +300,6 @@ def _thaw(value: FrozenJSON) -> JSON:
 
 
 def _call_entry(case: Case) -> JSON:
-    """The call as the case file wrote it. `runs` says whether the case lets the call execute to check its effects."""
     fields: dict[str, JSON]
     match case.action:
         case Shell(command):
@@ -315,14 +322,16 @@ def _expected_entry(expect: Expectation) -> JSON:
     return {
         "decision": expect.decision.value,
         "by": expect.by.value if expect.by is not None else None,
-        "effects": {
-            "present": [str(path) for path in effects.present],
-            "absent": [str(path) for path in effects.absent],
-            "ok": effects.ok,
-            "output": effects.output,
-        }
-        if effects is not None
-        else None,
+        "effects": (
+            {
+                "present": [str(path) for path in effects.present],
+                "absent": [str(path) for path in effects.absent],
+                "ok": effects.ok,
+                "output": effects.output,
+            }
+            if effects is not None
+            else None
+        ),
     }
 
 

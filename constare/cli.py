@@ -1,14 +1,10 @@
-"""`constare [TARGET ...] [--project DIR] [--agent NAME] [--format human|json] [-q] [-j N] [--keep] [--uncontained]`
-
-The process boundary: argv and the environment are read here and nowhere else.
-"""
+"""CLI entry point: reads argv and env, runs replay.check, prints the report."""
 
 from __future__ import annotations
 
 import argparse
 import os
 import sys
-import traceback
 from collections.abc import Sequence
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -18,74 +14,54 @@ from .version import __version__
 if TYPE_CHECKING:
     from .model import Host
 
+# Keep in sync with casefile.CASES_DIR and agents.AGENTS.
+_CASES_HELP = "a case file, a directory of case files, or FILE::CASE NAME (default: every file under constare/)"
+_AGENT_HELP = "one of: claude-code"
+
 
 def __getattr__(name: str) -> object:
+    mod: object
     if name == "report":
         from . import report
 
-        globals()["report"] = report
-        return report
-    if name == "replay":
+        mod = report
+    elif name == "replay":
         from . import replay
 
-        globals()["replay"] = replay
-        return replay
-    if name == "containment":
+        mod = replay
+    elif name == "containment":
         from . import containment
 
-        globals()["containment"] = containment
-        return containment
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-
-
-def main(argv: Sequence[str] | None = None) -> int:
-    """Parse arguments, build Host, call replay.check, print the report, return the exit code.
-
-    Started from the command line on a machine where bwrap can start a
-    namespace, the process plans the suite and then re-executes into it.
-    Called with `argv`, it stays in the caller's process.
-
-    Usage errors and a `--project` that is not a directory exit 3, like every
-    other run that judged nothing. An unexpected error, including an
-    interrupt, also exits 3, so a crash is never mistaken for a failed or a
-    passed case. A printed report is the only thing on stdout. Help, version,
-    a usage error and that stop do not print a report.
-    """
-    supplied = argv is not None
-    raw = list(argv) if argv is not None else sys.argv[1:]
-    if not supplied and raw and raw[0].startswith("--constare-"):
-        from . import containment
-
-        visible = raw[2:] if containment.inside(os.environ, raw) else raw
+        mod = containment
     else:
-        visible = raw
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    globals()[name] = mod
+    return mod
 
-    if "-h" in visible or "--help" in visible:
-        from .agents import AGENTS
-        from .casefile import CASES_DIR
 
-        cases_help = (
-            "a case file, a directory of case files, or FILE::CASE NAME "
-            f"(default: every file under {CASES_DIR}/)"
-        )
-        agent_help = f"one of: {', '.join(sorted(AGENTS))}"
-    else:
-        cases_help = ""
-        agent_help = ""
+def _write_stdout(text: str) -> None:
+    try:
+        sys.stdout.write(text)
+    except UnicodeEncodeError:
+        encoding = sys.stdout.encoding or "ascii"
+        try:
+            "·".encode(encoding)
+        except UnicodeEncodeError:
+            text = text.replace("·", "|")
+        sys.stdout.write(text.encode(encoding, errors="replace").decode(encoding))
 
+
+def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="constare",
         description="Check that a coding agent enforces the permission rules and hooks you wrote.",
     )
-    parser.add_argument("targets", nargs="*", metavar="TARGET", help=cases_help)
+    parser.add_argument("targets", nargs="*", metavar="TARGET", help=_CASES_HELP)
     parser.add_argument("--project", metavar="DIR", type=Path, help="the repository to test (default: the git root)")
-    parser.add_argument("--agent", metavar="NAME", default="claude-code", help=agent_help)
+    parser.add_argument("--agent", metavar="NAME", default="claude-code", help=_AGENT_HELP)
     parser.add_argument("--format", choices=("human", "json"), default="human", help="output format (default: human)")
     parser.add_argument(
-        "-q",
-        "--quiet",
-        action="store_true",
-        help="only print failing and unknown cases and the summary (human format)",
+        "-q", "--quiet", action="store_true", help="only print failing and unknown cases and the summary (human format)"
     )
     parser.add_argument("-j", "--jobs", metavar="N", type=int, help="cases replayed in parallel")
     parser.add_argument("--keep", action="store_true", help="keep each replay directory and print where they are")
@@ -96,24 +72,55 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     parser.add_argument("--no-cache", action="store_true", help="ignore any cached self-check result")
     parser.add_argument("--version", action="version", version=f"constare {__version__}")
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Parse argv, run replay.check, print the report, and return its exit code (3 on usage/crash errors)."""
+    supplied = argv is not None
+    raw = list(argv) if argv is not None else sys.argv[1:]
+    if not supplied and raw and raw[0] == "--constare-namespace":
+        from . import containment
+
+        visible = raw[2:] if containment.inside(os.environ, raw) else raw
+    else:
+        visible = raw
+
     try:
-        args = parser.parse_args(visible)
+        args = _parser().parse_args(visible)
     except SystemExit as stopped:
         return 0 if stopped.code == 0 else 3
 
-    if args.project is not None and not args.project.is_dir():
-        print(f"constare: --project {args.project} is not a directory", file=sys.stderr)
-        return 3
     if args.jobs is not None and args.jobs <= 0:
         print(f"constare: --jobs must be a positive integer, got {args.jobs}", file=sys.stderr)
         return 3
 
     from . import containment, replay, report
     from .casefile import parse_target
+    from .model import Report
 
+    judged = False
     try:
-        host = host_from_environment(args.project)
-        targets = [parse_target(target, Path.cwd()) for target in args.targets]
+        if args.project is not None:
+            try:
+                is_dir = args.project.is_dir()
+            except (OSError, ValueError) as error:
+                print(
+                    f"constare: --project {report.sanitize(str(args.project))} is not accessible: "
+                    f"{report.sanitize(str(error))}",
+                    file=sys.stderr,
+                )
+                return 3
+            if not is_dir:
+                print(f"constare: --project {report.sanitize(str(args.project))} is not a directory", file=sys.stderr)
+                return 3
+        cwd = Path.cwd()
+        try:
+            host = host_from_environment(args.project, cwd=cwd)
+        except RuntimeError as error:
+            print(f"constare: {report.sanitize(str(error))}", file=sys.stderr)
+            return 3
+        targets = [parse_target(target, cwd) for target in args.targets]
         host, enter = containment.arrange(host, args.agent, None if supplied else raw)
         outcome = replay.check(
             targets,
@@ -125,24 +132,41 @@ def main(argv: Sequence[str] | None = None) -> int:
             enter=enter,
             cache=not args.no_cache,
         )
+        judged = isinstance(outcome, Report)
         if args.format == "json":
-            sys.stdout.write(report.machine(outcome))
+            _write_stdout(report.machine(outcome))
         else:
-            color = sys.stdout.isatty() and "NO_COLOR" not in os.environ
-            sys.stdout.write(report.human(outcome, color=color, quiet=args.quiet))
+            color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
+            _write_stdout(report.human(outcome, color=color, quiet=args.quiet))
         return outcome.exit_code
+    except SystemExit as stopped:
+        if isinstance(stopped.code, str) and stopped.code:
+            print(f"constare: {report.sanitize(stopped.code)}", file=sys.stderr)
+        if judged:
+            print(
+                "constare: stopped by an unexpected error after judging cases; report was not printed",
+                file=sys.stderr,
+            )
+        return stopped.code if isinstance(stopped.code, int) and not isinstance(stopped.code, bool) else 3
     except (Exception, KeyboardInterrupt):
+        import traceback
+
         traceback.print_exc()
-        print("constare: stopped by an unexpected error; nothing was judged", file=sys.stderr)
+        msg = (
+            "stopped by an unexpected error after judging cases; report was not printed"
+            if judged
+            else "stopped by an unexpected error; nothing was judged"
+        )
+        print(f"constare: {msg}", file=sys.stderr)
         return 3
 
 
-def host_from_environment(project: Path | None) -> Host:
-    """Project: --project, else the git root of the cwd, else the cwd. Resolved with realpath."""
+def host_from_environment(project: Path | None, *, cwd: Path | None = None) -> Host:
+    """Build Host using --project, else the nearest git root above cwd, else cwd."""
     from .model import Host
 
-    cwd = Path.cwd()
-    root = project or next((path for path in (cwd, *cwd.parents) if (path / ".git").exists()), cwd)
+    here = Path.cwd() if cwd is None else cwd
+    root = project or next((path for path in (here, *here.parents) if (path / ".git").exists()), here)
     return Host(
         project=Path(os.path.realpath(root)),
         home=Path(os.path.realpath(Path.home())),

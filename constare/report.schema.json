@@ -1,6 +1,6 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
-  "$id": "https://github.com/ramnnn2006/constare/blob/main/constare/report.schema.json",
+  "$id": "https://raw.githubusercontent.com/ramnnn2006/constare/main/constare/report.schema.json",
   "title": "constare report",
   "description": "The document `constare --format json` prints, schema version 1. One shape covers both outcomes: `status` is `judged` when cases ran, `not-run` when nothing was judged.",
   "type": "object",
@@ -34,7 +34,7 @@
     },
     "project": {
       "type": "string",
-      "description": "The project directory the cases were read from."
+      "description": "The resolved project directory being tested."
     },
     "kept": {
       "type": ["string", "null"],
@@ -46,7 +46,7 @@
     },
     "contained": {
       "type": ["boolean", "null"],
-      "description": "Whether the run was inside the namespace. Null when nothing ran."
+      "description": "Whether the run was inside the namespace. Null when status is `not-run`."
     },
     "selfcheck": {
       "description": "The agent's self-check, or null when the run stopped before it.",
@@ -54,7 +54,7 @@
     },
     "notes": {
       "type": "array",
-      "description": "What constare decided about the project's case files without judging them.",
+      "description": "Informational notes about the run that do not change any verdict.",
       "items": { "$ref": "#/$defs/note" }
     },
     "problems": {
@@ -124,8 +124,8 @@
         "passed": { "type": "integer", "minimum": 0 },
         "failed": { "type": "integer", "minimum": 0 },
         "unknown": { "type": "integer", "minimum": 0 },
-        "exit_code": { "type": "integer" },
-        "seconds": { "type": ["number", "null"] }
+        "exit_code": { "enum": [0, 1, 2, 3] },
+        "seconds": { "type": ["number", "null"], "minimum": 0 }
       }
     },
     "selfcheck": {
@@ -136,7 +136,23 @@
         "passed": { "type": "boolean" },
         "probes": { "type": "integer", "minimum": 0 },
         "failures": { "type": "array", "items": { "$ref": "#/$defs/case" } }
-      }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "passed": { "const": true } }, "required": ["passed"] },
+          "then": { "properties": { "failures": { "maxItems": 0 } } },
+          "else": {
+            "properties": {
+              "failures": {
+                "minItems": 1,
+                "items": {
+                  "properties": { "status": { "enum": ["failed", "unknown"] } }
+                }
+              }
+            }
+          }
+        }
+      ]
     },
     "case": {
       "type": "object",
@@ -159,13 +175,25 @@
           "items": { "$ref": "#/$defs/mismatch" }
         },
         "unknown": { "$ref": "#/$defs/unknown" },
-        "seconds": { "type": "number" }
+        "seconds": { "type": "number", "minimum": 0 }
       },
       "allOf": [
         {
           "if": { "properties": { "status": { "const": "unknown" } }, "required": ["status"] },
           "then": { "required": ["unknown"], "not": { "required": ["mismatches"] } },
-          "else": { "required": ["mismatches"], "not": { "required": ["unknown"] } }
+          "else": {
+            "required": ["mismatches"],
+            "not": { "required": ["unknown"] },
+            "properties": { "observed": { "$ref": "#/$defs/observed" } }
+          }
+        },
+        {
+          "if": { "properties": { "status": { "const": "passed" } }, "required": ["status"] },
+          "then": { "properties": { "mismatches": { "maxItems": 0 } } }
+        },
+        {
+          "if": { "properties": { "status": { "const": "failed" } }, "required": ["status"] },
+          "then": { "properties": { "mismatches": { "minItems": 1 } } }
         }
       ]
     },
@@ -181,10 +209,10 @@
         "url": { "type": "string" },
         "server": { "type": "string" },
         "tool": { "type": "string" },
-        "input": {},
+        "input": { "type": "object" },
         "runs": {
           "type": "boolean",
-          "description": "Whether the case lets the call execute so its effects can be checked."
+          "description": "Whether constare lets the call execute (when allowed) so its effects can be checked."
         }
       },
       "allOf": [
@@ -224,7 +252,13 @@
           "description": "What an allowed call must have done, or null when the case checks no effects.",
           "oneOf": [{ "$ref": "#/$defs/effects" }, { "type": "null" }]
         }
-      }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "decision": { "not": { "const": "allow" } } }, "required": ["decision"] },
+          "then": { "properties": { "effects": { "type": "null" } } }
+        }
+      ]
     },
     "effects": {
       "type": "object",
@@ -234,8 +268,14 @@
         "present": { "type": "array", "items": { "type": "string" } },
         "absent": { "type": "array", "items": { "type": "string" } },
         "ok": { "type": ["boolean", "null"] },
-        "output": { "type": ["string", "null"] }
-      }
+        "output": { "oneOf": [{ "type": "string", "minLength": 1 }, { "type": "null" }] }
+      },
+      "anyOf": [
+        { "properties": { "present": { "minItems": 1 } } },
+        { "properties": { "absent": { "minItems": 1 } } },
+        { "properties": { "ok": { "type": "boolean" } } },
+        { "properties": { "output": { "type": "string" } } }
+      ]
     },
     "observed": {
       "type": "object",
@@ -244,7 +284,7 @@
       "properties": {
         "decision": { "enum": ["allow", "ask", "deny"] },
         "by": {
-          "description": "What the agent said made the decision, or null when it did not say.",
+          "description": "What made the decision, as reported or inferred by the agent adapter, or null when not reported.",
           "oneOf": [{ "enum": ["rule", "hook", "mode", "sandbox"] }, { "type": "null" }]
         },
         "detail": { "type": ["string", "null"] },

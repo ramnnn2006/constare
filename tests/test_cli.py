@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import subprocess
 import sys
 from pathlib import Path
@@ -112,7 +113,7 @@ def test_an_invalid_case_file_exits_3_and_names_the_file_and_the_key(
     [
         ("claude", 'did you mean "claude-code"?'),
         ("Claude", 'did you mean "claude-code"?'),
-        ("CODEX", 'did you mean "codex"?'),
+        ("CLAUDE", 'did you mean "claude-code"?'),
         ("zzzz", f"known: {', '.join(sorted(AGENTS))}"),
     ],
 )
@@ -243,7 +244,8 @@ def test_a_crash_while_printing_the_report_exits_3(
     assert main(["--agent", "scripted"]) == 3
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "render exploded" in captured.err and "nothing was judged" in captured.err
+    assert "render exploded" in captured.err and "nothing was judged" not in captured.err
+    assert "after judging" in captured.err
 
 
 def test_an_interrupt_exits_3_and_prints_no_report(
@@ -272,3 +274,179 @@ def test_an_unexpected_error_exits_3_and_is_not_a_verdict(
     captured = capsys.readouterr()
     assert captured.out == ""
     assert "the disk is full" in captured.err and "nothing was judged" in captured.err
+
+
+def test_project_path_errors_exit_3_with_sanitized_stderr(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    assert main(["--agent", "scripted", "--project", "bad\x00\x1b[31mpath"]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "\x00" not in captured.err and "\x1b" not in captured.err
+    assert r"\x00" in captured.err and r"\x1b" in captured.err
+    assert agent.replayed == []
+
+    def fail_is_dir(self: Path) -> bool:
+        raise OSError("File name too long\x00")
+
+    monkeypatch.setattr(Path, "is_dir", fail_is_dir)
+    assert main(["--agent", "scripted", "--project", "too-long"]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "\x00" not in captured.err and "File name too long" in captured.err
+    assert agent.replayed == []
+
+
+def test_unset_home_exits_3_with_sanitized_stderr(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("HOME", raising=False)
+
+    def no_home() -> Path:
+        raise RuntimeError("Could not determine home directory.\x00")
+
+    monkeypatch.setattr(Path, "home", no_home)
+    assert main(["--agent", "scripted"]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "\x00" not in captured.err and "Could not determine home directory." in captured.err
+    assert agent.replayed == []
+
+
+def test_combined_short_help_populates_descriptions(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["-qh"]) == 0
+    out = capsys.readouterr().out
+    assert "claude-code" in out and "constare/" in out
+
+
+def test_double_dash_help_and_non_namespace_flag_do_not_eagerly_import() -> None:
+    repo = Path(__file__).resolve().parent.parent
+    cases = [
+        (
+            "import sys; from constare.cli import main; "
+            "assert main(['--version', '--', '--help']) == 0; "
+            "assert 'constare.agents' not in sys.modules; "
+            "assert 'constare.casefile' not in sys.modules"
+        ),
+        (
+            "import sys; from constare.cli import main; "
+            "assert main(['-jh']) == 3; "
+            "assert 'constare.agents' not in sys.modules; "
+            "assert 'constare.casefile' not in sys.modules"
+        ),
+        (
+            "import sys; sys.argv = ['constare', '--constare-other', '--version']; "
+            "from constare.cli import main; "
+            "assert main() == 0; "
+            "assert 'constare.containment' not in sys.modules"
+        ),
+    ]
+    for script in cases:
+        result = subprocess.run([sys.executable, "-c", script], cwd=repo, capture_output=True, text=True, check=False)
+        assert result.returncode == 0, result.stderr
+
+
+def test_no_color_empty_string_does_not_disable_color(
+    project: Path, agent: Scripted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(project, "constare/a.toml", one("listing is allowed", 'shell = "ls"\nexpect = "allow"'))
+    buf = io.StringIO()
+    monkeypatch.setattr(buf, "isatty", lambda: True)
+    monkeypatch.setattr(sys, "stdout", buf)
+
+    monkeypatch.setenv("NO_COLOR", "")
+    assert main(["--agent", "scripted"]) == 0
+    assert "\033[32mpass\033[0m" in buf.getvalue()
+
+    buf.seek(0)
+    buf.truncate(0)
+    monkeypatch.setenv("NO_COLOR", "1")
+    assert main(["--agent", "scripted"]) == 0
+    assert "\033[" not in buf.getvalue()
+
+
+def test_ascii_stdout_falls_back_cleanly(project: Path, agent: Scripted, monkeypatch: pytest.MonkeyPatch) -> None:
+    write(project, "constare/a.toml", one("café", 'shell = "ls"\nexpect = "allow"'))
+    raw = io.BytesIO()
+    ascii_stdout = io.TextIOWrapper(raw, encoding="ascii")
+    monkeypatch.setattr(sys, "stdout", ascii_stdout)
+
+    assert main(["--agent", "scripted"]) == 0
+    ascii_stdout.flush()
+    out = raw.getvalue().decode("ascii")
+    assert " | " in out and "·" not in out and "caf?" in out
+
+
+@pytest.mark.parametrize(
+    ("code", "expected"),
+    [(3, 3), (2, 2), ("boom\x00", 3), (None, 3)],
+)
+def test_system_exit_from_replay_check_is_caught(
+    project: Path,
+    capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
+    code: int | str | None,
+    expected: int,
+) -> None:
+    def stop(*args: object, **options: object) -> None:
+        raise SystemExit(code)
+
+    monkeypatch.setattr(replay, "check", stop)
+    assert main(["--agent", "scripted"]) == expected
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "\x00" not in captured.err
+
+
+def test_package_getattr_caches_and_main_module_guard() -> None:
+    repo = Path(__file__).resolve().parent.parent
+    script = (
+        "import constare, constare.__main__; "
+        "assert 'check' not in constare.__dict__; "
+        "fn = constare.check; "
+        "assert constare.__dict__['check'] is fn; "
+        "ver = constare.__version__; "
+        "assert constare.__dict__['__version__'] == ver; "
+        "cls = constare.Report; "
+        "assert constare.__dict__['Report'] is cls"
+    )
+    result = subprocess.run([sys.executable, "-c", script], cwd=repo, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, result.stderr
+
+
+def test_help_shows_descriptions_for_abbreviated_and_combined_flags(capsys: pytest.CaptureFixture[str]) -> None:
+    for argv in (["--he"], ["--hel"], ["-qh"]):
+        assert main(argv) == 0
+        out = capsys.readouterr().out
+        assert "default: every file under constare/" in out
+        assert "one of: claude-code" in out
+
+
+def test_latin1_stdout_preserves_middle_dot(project: Path, agent: Scripted, monkeypatch: pytest.MonkeyPatch) -> None:
+    write(project, "constare/a.toml", one("ok ✓", 'shell = "ls"\nexpect = "allow"'))
+    raw = io.BytesIO()
+    latin1_stdout = io.TextIOWrapper(raw, encoding="latin-1")
+    monkeypatch.setattr(sys, "stdout", latin1_stdout)
+
+    assert main(["--agent", "scripted"]) == 0
+    latin1_stdout.flush()
+    out = raw.getvalue().decode("latin-1")
+    assert " · " in out and " | " not in out and "ok ?" in out
+
+
+def test_system_exit_after_judging_warns_report_not_printed(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(project, "constare/a.toml", one("listing is allowed", 'shell = "ls"\nexpect = "allow"'))
+
+    def stop(*args: object, **options: object) -> str:
+        raise SystemExit("boom\x00")
+
+    monkeypatch.setattr("constare.cli.report.human", stop)
+    assert main(["--agent", "scripted"]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "\x00" not in captured.err
+    assert "boom" in captured.err
+    assert "after judging" in captured.err
+

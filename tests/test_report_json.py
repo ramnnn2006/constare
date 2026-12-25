@@ -5,14 +5,16 @@ from __future__ import annotations
 import importlib.resources
 import json
 from pathlib import Path
-from typing import Any
+from typing import Any, get_args, get_type_hints
 
 import jsonschema
 import pytest
 
 from constare.model import (
+    ACTIONS,
     AgentInfo,
     Decision,
+    ExitCode,
     Failed,
     HookRun,
     Mechanism,
@@ -377,7 +379,7 @@ def test_a_judged_document_conforms_to_the_published_schema() -> None:
             Passed(GIT[0], seen("allow", None), 0.8),
             Failed(GIT[1], asked, (Mismatch("decision", "deny", "ask"),), 0.8),
             Unknown(GIT[2], seen("ask", None), UnseenReason.BY_NOT_REPORTED, "the agent did not say what asked", 0.7),
-            Passed(probe, Seen(Decision.ALLOW, Mechanism.RULE, None, (), ToolResult(False, "disk full")), 0.5),
+            Passed(probe, Seen(Decision.ALLOW, Mechanism.RULE, None, (), ToolResult(True, "ok")), 0.5),
         ),
         4.6,
     )
@@ -417,3 +419,88 @@ def test_the_published_schema_rejects_a_document_that_drifts() -> None:
     drifted["cases"][0]["status"] = "ok"
 
     assert not VALIDATOR.is_valid(drifted)
+
+
+def test_published_schema_is_valid_draft_2020_12() -> None:
+    jsonschema.Draft202012Validator.check_schema(SCHEMA_DOCUMENT)
+
+
+def test_schema_enums_match_model() -> None:
+    defs = SCHEMA_DOCUMENT["$defs"]
+    decisions = [item.value for item in Decision]
+    mechanisms = [item.value for item in Mechanism]
+    assert defs["expected"]["properties"]["decision"]["enum"] == decisions
+    assert defs["observed"]["properties"]["decision"]["enum"] == decisions
+    assert defs["expected"]["properties"]["by"]["oneOf"][0]["enum"] == mechanisms
+    assert defs["observed"]["properties"]["by"]["oneOf"][0]["enum"] == mechanisms
+    assert defs["call"]["properties"]["action"]["enum"] == [action.KEY for action in ACTIONS]
+    assert defs["unknown"]["properties"]["reason"]["enum"] == [item.value for item in UnseenReason]
+    assert defs["summary"]["properties"]["exit_code"]["enum"] == [int(item) for item in ExitCode]
+    assert defs["mismatch"]["properties"]["what"]["enum"] == list(get_args(get_type_hints(Mismatch)["what"]))
+
+
+@pytest.mark.parametrize("bad_seconds", [-0.0, -1.0, float("nan"), float("inf"), float("-inf")])
+def test_nonfinite_and_negative_zero_seconds_serialize_safely(bad_seconds: float) -> None:
+    raw = machine(judged(Passed(GIT[0], seen("allow", None), bad_seconds), seconds=bad_seconds))
+    assert "NaN" not in raw and "Infinity" not in raw and "-0.0" not in raw
+    parsed = json.loads(raw)
+    assert parsed["summary"]["seconds"] == 0.0
+    assert parsed["cases"][0]["seconds"] == 0.0
+    assert VALIDATOR.is_valid(parsed)
+
+
+@pytest.mark.parametrize(
+    "mutation",
+    [
+        lambda doc: doc["summary"].update({"exit_code": 4}),
+        lambda doc: doc["summary"].update({"seconds": -0.1}),
+        lambda doc: doc["cases"][0].update({"seconds": -0.1}),
+        lambda doc: doc["selfcheck"].update({"passed": True, "failures": [doc["cases"][0]]}),
+        lambda doc: doc["selfcheck"].update({"passed": False, "failures": []}),
+        lambda doc: doc["selfcheck"].update({"passed": False, "failures": [doc["cases"][0]]}),
+        lambda doc: doc["cases"][0].update(
+            {"mismatches": [{"what": "decision", "expected": "allow", "observed": "deny"}]}
+        ),
+        lambda doc: doc["cases"][0].update({"observed": None}),
+        lambda doc: doc["cases"][1].update({"mismatches": []}),
+        lambda doc: doc["cases"][1].update({"observed": None}),
+        lambda doc: doc["cases"][1]["expected"].update(
+            {"effects": {"present": ["x"], "absent": [], "ok": None, "output": None}}
+        ),
+        lambda doc: doc["cases"][0]["expected"].update(
+            {"effects": {"present": [], "absent": [], "ok": None, "output": None}}
+        ),
+        lambda doc: doc["cases"][0]["expected"].update(
+            {"effects": {"present": [], "absent": [], "ok": None, "output": ""}}
+        ),
+        lambda doc: doc["cases"][0].update(
+            {"call": {"action": "mcp", "server": "s", "tool": "t", "input": ["not-an-object"], "runs": False}}
+        ),
+    ],
+    ids=[
+        "exit_code_out_of_range",
+        "summary_negative_seconds",
+        "case_negative_seconds",
+        "selfcheck_passed_with_failures",
+        "selfcheck_failed_without_failures",
+        "selfcheck_failure_passed_status",
+        "passed_with_mismatches",
+        "passed_with_null_observed",
+        "failed_without_mismatches",
+        "failed_with_null_observed",
+        "non_allow_with_effects",
+        "empty_effects",
+        "empty_effects_output",
+        "mcp_input_not_object",
+    ],
+)
+def test_published_schema_rejects_invalid_invariants(mutation: Any) -> None:
+    doc = document(
+        judged(
+            Passed(GIT[0], seen("allow", None), 0.1),
+            Failed(GIT[1], seen("allow", None), (Mismatch("decision", "deny", "allow"),), 0.1),
+        )
+    )
+    mutation(doc)
+    assert not VALIDATOR.is_valid(doc)
+

@@ -125,3 +125,30 @@ def test_a_format_that_does_not_exist_is_a_usage_error(
     assert captured.out == ""
     assert "--format" in captured.err
     assert agent.replayed == []
+
+
+def test_crash_after_judging_in_json_mode_does_not_say_nothing_was_judged(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(project, "constare/a.toml", one("listing is allowed", 'shell = "ls"\nexpect = "allow"'))
+
+    def explode(*args: object, **options: object) -> str:
+        raise RuntimeError("json exploded")
+
+    monkeypatch.setattr("constare.cli.report.machine", explode)
+
+    assert main(["--agent", "scripted", "--format", "json"]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "json exploded" in captured.err and "nothing was judged" not in captured.err
+
+
+def test_project_with_nul_byte_exits_3_with_sanitized_stderr_in_json_mode(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["--agent", "scripted", "--format", "json", "--project", "bad\x00dir"]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "\x00" not in captured.err and r"\x00" in captured.err
+    assert agent.replayed == []
+
