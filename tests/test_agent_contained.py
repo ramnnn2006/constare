@@ -56,18 +56,16 @@ CASE = '[[case]]\nname = "listing is allowed"\nshell = "ls"\nexpect = "allow"\n'
 def test_a_run_from_the_command_line_cannot_see_the_home_or_reach_outside_its_namespace(
     agent_binary: Path, tmp_path: Path
 ) -> None:
-    home, project = tmp_path / "home", tmp_path / "project"
+    home, project, cache = tmp_path / "home", tmp_path / "project", tmp_path / "cache"
     project.mkdir()
-    found = containment.probe(Host(project, home, {}, os.environ["PATH"]))
+    env = {"PATH": os.environ["PATH"], "HOME": str(home), "XDG_CACHE_HOME": str(cache)}
+    found = containment.probe(Host(project, home, env, os.environ["PATH"]))
     if isinstance(found, Containment):
         pytest.skip(f"this machine cannot build a namespace: {found.reason}")
     write(home, ".ssh/id_ed25519", "private key")
     write(home, ".claude/.credentials.json", '{"token": "real"}')
     write(project, "constare/cases.toml", CASE)
     write(project, ".claude/settings.json", json.dumps(SETTINGS))
-    env = {"PATH": os.environ["PATH"], "HOME": str(home)}
-    if "XDG_CACHE_HOME" in os.environ:
-        env["XDG_CACHE_HOME"] = os.environ["XDG_CACHE_HOME"]
 
     with socket.create_server(("127.0.0.1", 0)) as listener:
         port = listener.getsockname()[1]

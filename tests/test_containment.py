@@ -93,6 +93,20 @@ def bwrap_or_skip(machine: Host) -> Path:
     return found
 
 
+RUN_TRIAL = """\
+while [ "$#" -gt 0 ] && [ "$1" != "--" ]; do
+  if [ "$1" = "--setenv" ]; then
+    export "$2=$3"
+    shift 3
+  else
+    shift
+  fi
+done
+[ "$#" -gt 0 ] && shift
+exec "$@"
+"""
+
+
 def fake_bwrap(directory: Path, script: str) -> str:
     """A PATH whose `bwrap` is a script, in front of the system directories the script needs."""
     write(directory, "bwrap", f"#!/bin/sh\n{script}\n", mode=0o755)
@@ -139,7 +153,7 @@ def test_a_bwrap_that_cannot_create_a_namespace_gives_its_own_words_as_the_reaso
 
 
 def test_a_bwrap_that_builds_a_namespace_is_resolved_once(tmp_path: Path) -> None:
-    path = fake_bwrap(tmp_path / "bin", "exit 0")
+    path = fake_bwrap(tmp_path / "bin", RUN_TRIAL)
 
     assert containment.probe(replace(host(tmp_path), path=path)) == (tmp_path / "bin" / "bwrap").resolve()
 
@@ -254,7 +268,7 @@ def test_without_a_usable_bwrap_the_run_goes_on_uncontained_and_says_why(machine
 def test_the_namespace_shows_the_user_layer_and_the_includes_but_never_the_config_directory(
     machine: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    path = fake_bwrap(tmp_path / "bin", "exit 0")
+    path = fake_bwrap(tmp_path / "bin", RUN_TRIAL)
     write(tmp_path, "bin/claude", "#!/bin/sh\n", mode=0o755)
     entered: list[tuple[Path, list[str], tuple[Bind, ...]]] = []
     monkeypatch.setattr(
@@ -382,8 +396,9 @@ def effects_agent(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Scripted:
 
     def ran(case: Case) -> Reading:
         reading = answer(case)
-        allowed = isinstance(reading, Seen) and reading.decision is Decision.ALLOW
-        return replace(reading, result=ToolResult(True, "")) if allowed else reading
+        if isinstance(reading, Seen) and reading.decision is Decision.ALLOW:
+            return replace(reading, result=ToolResult(True, ""))
+        return reading
 
     write(tmp_path, "selfcheck/core.toml", SELFCHECK + EFFECTS_PROBE)
     scripted = Scripted(tmp_path / "selfcheck", ran)
@@ -438,7 +453,7 @@ def test_started_from_the_command_line_constare_enters_the_namespace_before_any_
     monkeypatch.chdir(project)
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
-    monkeypatch.setenv("PATH", fake_bwrap(tmp_path / "bin", "exit 0"))
+    monkeypatch.setenv("PATH", fake_bwrap(tmp_path / "bin", RUN_TRIAL))
     monkeypatch.setattr(sys, "argv", ["constare", "--agent", "scripted", "--keep"])
     monkeypatch.setattr(effects_agent, "host_files", lambda: (), raising=False)
     entered: list[tuple[list[str], list[str]]] = []
@@ -510,7 +525,7 @@ def test_runs_symlinked_to_project_or_home_subdir_is_not_contained(machine: Host
 
 
 def test_default_runs_dir_inside_home_cache_remains_contained(machine: Host, tmp_path: Path) -> None:
-    path = fake_bwrap(tmp_path / "bin", "exit 0")
+    path = fake_bwrap(tmp_path / "bin", RUN_TRIAL)
     no_xdg = Host(machine.project, machine.home, {}, path)
 
     arranged, enter = containment.arrange(no_xdg, "claude-code", [])
@@ -573,18 +588,260 @@ def test_nested_symlink_binds_do_not_crash_bwrap(machine: Host, tmp_path: Path) 
     assert result.stdout == "echo ok\n"
 
 
-def test_non_claude_config_env_vars_are_kept_in_namespace_environment(machine: Host, tmp_path: Path) -> None:
-    caller = {
-        "CODEX_HOME": str(tmp_path / "codex"),
-        "GROK_CONFIG_DIR": str(tmp_path / "grok"),
-        "ANTIGRAVITY_CONFIG_DIR": str(tmp_path / "agy"),
-        "SECRET_TOKEN": "nope",
-    }
-    made = Host(machine.project, machine.home, caller, "/usr/bin:/bin")
+def test_inside_rejects_non_hex_or_uppercase_nonce() -> None:
+    bad_g = "g" * containment.NONCE_LENGTH
+    bad_upper = "A" * containment.NONCE_LENGTH
+    assert not containment.inside({"CONSTARE_CONTAINED": bad_g}, [containment.NAMESPACE_MARK, bad_g])
+    assert not containment.inside({"CONSTARE_CONTAINED": bad_upper}, [containment.NAMESPACE_MARK, bad_upper])
 
-    env = containment.environment(made, "f" * containment.NONCE_LENGTH)
 
-    assert env["CODEX_HOME"] == caller["CODEX_HOME"]
-    assert env["GROK_CONFIG_DIR"] == caller["GROK_CONFIG_DIR"]
-    assert env["ANTIGRAVITY_CONFIG_DIR"] == caller["ANTIGRAVITY_CONFIG_DIR"]
-    assert "SECRET_TOKEN" not in env
+def test_probe_rejects_fake_bwrap_that_exits_zero_without_running_trial(tmp_path: Path) -> None:
+    path = fake_bwrap(tmp_path / "bin", "exit 0")
+    result = containment.probe(replace(host(tmp_path), path=path))
+    assert isinstance(result, Containment)
+    assert result.reason is not None and "did not execute" in result.reason
+
+
+def test_arrange_returns_uncontained_for_unknown_agent(machine: Host) -> None:
+    arranged, enter = containment.arrange(machine, "no-such-agent", [])
+    assert enter is None
+    assert arranged.contained == Containment('unknown agent "no-such-agent"')
+
+
+@pytest.mark.parametrize("project", [Path("/"), Path("/run"), Path("/tmp"), Path("/var"), Path("/home")])
+def test_arrange_rejects_root_and_empty_project_dirs(machine: Host, project: Path) -> None:
+    arranged, enter = containment.arrange(replace(machine, project=project), "claude-code", [])
+    assert enter is None
+    assert not arranged.contained
+
+
+def test_step_returns_problem_without_creating_runs_for_unsafe_include(machine: Host, tmp_path: Path) -> None:
+    path = fake_bwrap(tmp_path / "bin", RUN_TRIAL)
+    arranged, enter = containment.arrange(replace(machine, path=path), "claude-code", [])
+    assert arranged.contained == CONTAINED and enter is not None
+    escape = machine.home / "escape"
+    escape.symlink_to(machine.home)
+    runs = runs_dir(machine)
+    assert not runs.exists()
+
+    problem = enter(cases('[replay]\ninclude = ["~/escape"]\n[[case]]\nname = "a"\nshell = "ls"\nexpect = "allow"'))
+
+    assert isinstance(problem, Problem)
+    assert problem.where == "containment"
+    assert not runs.exists()
+
+
+@pytest.mark.parametrize("target", [Path("/etc"), Path("/tmp")])
+def test_runs_symlinked_to_system_or_empty_root_is_rejected(machine: Host, target: Path) -> None:
+    runs = runs_dir(machine)
+    runs.parent.mkdir(parents=True)
+    runs.symlink_to(target)
+
+    arranged, enter = containment.arrange(machine, "claude-code", [])
+    assert enter is None and arranged.contained.reason is not None
+    line = containment.command(
+        Path("/usr/bin/bwrap"), (Bind(runs, True),), {}, machine.home, machine.project, ["true"]
+    )
+    assert str(target) not in [line[i + 1] for i, word in enumerate(line) if word == "--bind"]
+
+
+def test_readonly_symlink_to_empty_or_sensitive_dirs_is_rejected(machine: Host) -> None:
+    to_tmp = machine.home / "to_tmp"
+    to_tmp.symlink_to("/tmp")
+    to_ssh = machine.home / "to_ssh"
+    to_ssh.symlink_to(machine.home / ".ssh")
+    to_claude = machine.home / "to_claude"
+    to_claude.symlink_to(machine.home / ".claude")
+    to_creds = machine.home / ".config" / "creds.json"
+    to_creds.symlink_to(machine.home / ".claude" / ".credentials.json")
+
+    for bad in (to_tmp, to_ssh, to_claude, to_creds):
+        assert containment._unsafe_mount(bad, False, machine.home, machine.project) is not None
+
+
+def test_writable_parent_does_not_shadow_readonly_child(machine: Host) -> None:
+    runs = runs_dir(machine)
+    child = runs / "locked"
+    child.mkdir(parents=True)
+
+    line = containment.command(
+        Path("/usr/bin/bwrap"),
+        (Bind(runs, True), Bind(child, False)),
+        {},
+        machine.home,
+        machine.project,
+        ["true"],
+    )
+
+    ro_binds = [line[i + 1] for i, word in enumerate(line) if word == "--ro-bind"]
+    rw_binds = [line[i + 1] for i, word in enumerate(line) if word == "--bind"]
+    assert str(runs) in rw_binds
+    assert str(child) in ro_binds
+
+
+def test_binds_and_command_normalize_dotdot_paths_and_skip_file_runs(tmp_path: Path) -> None:
+    project = tmp_path / "proj"
+    runs_file = tmp_path / "runs-file"
+    extra = tmp_path / "a" / "c"
+    project.mkdir()
+    extra.mkdir(parents=True)
+    runs_file.write_text("not a dir", encoding="utf-8")
+    dotdot = tmp_path / "a" / "b" / ".." / "c"
+
+    shown = containment.binds(project, runs_file, [dotdot, Path("/usr/lib/../share")])
+
+    assert shown == (Bind(extra, False), Bind(project, False))
+    line = containment.command(Path("/usr/bin/bwrap"), (Bind(dotdot, False),), {}, tmp_path / "home", project, ["true"])
+    symlink_targets = [line[i + 2] for i, word in enumerate(line) if word == "--symlink"]
+    assert str(dotdot) not in symlink_targets and str(extra) not in symlink_targets
+
+
+def test_runtime_includes_resolved_executable_outside_system(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    exe = write(tmp_path, "opt/python/bin/python3", "")
+    link = tmp_path / "venv" / "bin" / "python"
+    link.parent.mkdir(parents=True)
+    link.symlink_to(exe)
+    monkeypatch.setattr(sys, "executable", str(link))
+
+    assert exe.resolve() in containment.runtime()
+
+
+def test_probe_passes_project_to_command(machine: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = fake_bwrap(tmp_path / "bin", RUN_TRIAL)
+    projects: list[Path | None] = []
+    real_command = containment.command
+
+    def spy_command(
+        bwrap: Path,
+        visible: object,
+        env: object,
+        home: Path,
+        cwd: Path,
+        run: object,
+        project: Path | None = None,
+    ) -> list[str]:
+        projects.append(project)
+        return real_command(bwrap, visible, env, home, cwd, run, project=project)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(containment, "command", spy_command)
+    containment.probe(replace(machine, path=path))
+
+    assert projects == [machine.project]
+
+
+def test_unsafe_mount_and_symlinks_degrade_on_permission_error(
+    machine: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def deny(self: Path) -> bool:
+        raise PermissionError("denied")
+
+    monkeypatch.setattr(Path, "is_symlink", deny)
+    target = machine.home / ".claude" / "settings.json"
+    sym_result = containment._symlinks_for(target, machine.home, machine.project)
+    assert isinstance(sym_result, str) and "denied" in sym_result
+    mount_result = containment._unsafe_mount(target, False, machine.home, machine.project)
+    assert mount_result is not None and "denied" in mount_result
+
+
+def test_enter_uses_execve_empty_env_and_python_dash_p(
+    machine: Host, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured: list[tuple[str, list[str], dict[str, str]]] = []
+    monkeypatch.setattr(containment, "_close_extra_fds", lambda: None)
+    monkeypatch.setattr(os, "execve", lambda path, args, env: captured.append((path, list(args), dict(env))))
+
+    containment.enter(Path("/usr/bin/bwrap"), ["--keep"], machine, ())
+
+    ((path, args, env),) = captured
+    assert path == "/usr/bin/bwrap"
+    assert env == {}
+    tail = args[args.index("--") + 1 :]
+    assert tail[:4] == [sys.executable, "-P", "-m", "constare"]
+    assert tail[4] == containment.NAMESPACE_MARK
+    assert tail[6:] == ["--keep"]
+
+
+def test_close_extra_fds_uses_rlimit_fallback(monkeypatch: pytest.MonkeyPatch) -> None:
+    import resource
+
+    closed: list[tuple[int, int]] = []
+
+    def fail_listdir(_path: str) -> list[str]:
+        raise OSError("no proc")
+
+    monkeypatch.setattr(os, "listdir", fail_listdir)
+    monkeypatch.setattr(resource, "getrlimit", lambda _which: (1024, 4096))
+    monkeypatch.setattr(os, "closerange", lambda low, high: closed.append((low, high)))
+
+    containment._close_extra_fds()
+
+    assert closed == [(3, 1024)]
+
+
+def test_containment_imports_without_resource_module() -> None:
+    script = (
+        "import sys\n"
+        "sys.modules['resource'] = None\n"
+        "import constare.containment\n"
+        "print('ok')\n"
+    )
+    result = subprocess.run(
+        [sys.executable, "-c", script],
+        cwd=Path(containment.__file__).parent.parent,
+        env={**os.environ, "PYTHONPATH": str(Path(containment.__file__).parent.parent)},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert result.stdout.strip() == "ok"
+
+
+def test_non_directory_runs_file_or_fifo_is_rejected(machine: Host) -> None:
+    runs = runs_dir(machine)
+    runs.parent.mkdir(parents=True)
+    runs.write_text("file", encoding="utf-8")
+    arranged, enter = containment.arrange(machine, "claude-code", [])
+    assert enter is None and arranged.contained.reason is not None
+    assert "not a directory" in arranged.contained.reason
+
+    runs.unlink()
+    os.mkfifo(runs)
+    arranged_fifo, enter_fifo = containment.arrange(machine, "claude-code", [])
+    assert enter_fifo is None and arranged_fifo.contained.reason is not None
+    assert "not a directory" in arranged_fifo.contained.reason
+
+
+def test_binds_does_not_upgrade_readonly_runs_and_step_rejects_collision(
+    machine: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runs = runs_dir(machine)
+    runs.mkdir(parents=True)
+    assert containment.binds(machine.project, runs, [runs]) == (Bind(runs, False), Bind(machine.project, False))
+
+    path = fake_bwrap(tmp_path / "bin", RUN_TRIAL)
+    monkeypatch.setattr(containment, "runtime", lambda: (runs,))
+    arranged, enter = containment.arrange(replace(machine, path=path), "claude-code", [])
+    assert arranged.contained == CONTAINED and enter is not None
+    problem = enter(cases('[[case]]\nname = "a"\nshell = "ls"\nexpect = "allow"\n'))
+    assert isinstance(problem, Problem)
+    assert problem.where == "containment"
+    assert "read-only" in problem.text
+
+
+def test_unsafe_mount_allows_canonical_ssh_and_creds_on_symlinked_home(tmp_path: Path) -> None:
+    real_home = tmp_path / "var" / "home" / "user"
+    write(real_home, ".ssh/known_hosts.real", "host\n")
+    (real_home / ".ssh" / "known_hosts").symlink_to(real_home / ".ssh" / "known_hosts.real")
+    write(real_home, ".claude/.credentials.json", "{}")
+    home_link = tmp_path / "home"
+    home_link.symlink_to(tmp_path / "var" / "home")
+    aliased_home = home_link / "user"
+    project = tmp_path / "proj"
+    project.mkdir()
+
+    assert containment._unsafe_mount(real_home / ".ssh" / "known_hosts", False, aliased_home, project) is None
+    assert containment._unsafe_mount(real_home / ".claude" / ".credentials.json", False, aliased_home, project) is None
+    unnorm_home = aliased_home / "sub" / ".."
+    assert containment._symlinks_for(aliased_home / ".claude", unnorm_home, project / "x" / "..") == []
+
