@@ -1,19 +1,23 @@
 [project]
 name = "constare"
 dynamic = ["version"]
-description = "Check that a coding agent enforces the permission rules and hooks you wrote."
+description = "Check that a coding agent enforces the permission rules, hooks, and sandbox settings you wrote."
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = []
 license = "MIT"
 license-files = ["LICENSE"]
-keywords = ["coding agent", "permissions", "hooks", "testing", "claude code", "claude-code", "grok", "codex", "agy", "antigravity"]
+keywords = ["coding agent", "permissions", "hooks", "testing", "claude code", "claude-code"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
     "Intended Audience :: Developers",
     "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
     "Topic :: Software Development :: Testing",
 ]
 
@@ -22,6 +26,15 @@ Homepage = "https://github.com/ramnnn2006/constare"
 Repository = "https://github.com/ramnnn2006/constare"
 Issues = "https://github.com/ramnnn2006/constare/issues"
 Changelog = "https://github.com/ramnnn2006/constare/blob/main/CHANGELOG.md"
+
+[project.optional-dependencies]
+dev = [
+    "ruff==0.17.5",
+    "mypy==2.4.1",
+    "pytest==9.2.0",
+    "jsonschema==4.26.0",
+    "build==1.4.0",
+]
 
 [project.scripts]
 constare = "constare.cli:main"
@@ -35,6 +48,9 @@ path = "constare/version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["constare"]
+
+[tool.hatch.build.targets.sdist]
+only-include = ["constare", "pyproject.toml", "README.md", "LICENSE", "CHANGELOG.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

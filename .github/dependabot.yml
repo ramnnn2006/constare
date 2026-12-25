@@ -10,3 +10,13 @@ updates:
           - "*"
     commit-message:
       prefix: "ci"
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    groups:
+      pip:
+        patterns:
+          - "*"
+    commit-message:
+      prefix: "build"
