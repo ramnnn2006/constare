@@ -13,7 +13,7 @@ from pathlib import Path
 
 import pytest
 
-from constare.agents.claude_code import ClaudeCode, tool_call
+from constare.agents.claude_code import ClaudeCode, mcp_standin, tool_call
 from constare.agents.claude_code._process import IsolatedEnv, IsolationError, build_env
 from constare.model import AgentInfo, Fetch, Host, McpCall, Unseen, UnseenReason
 from constare.workspace import Runs, Workspace, furnish
@@ -159,3 +159,32 @@ def test_nul_bytes_in_paths_or_variables_raise_isolation_error(ws: Workspace) ->
         IsolatedEnv(ws.root, {**env.vars, "PATH": "/usr/bin\x00/bin"})
     with pytest.raises(IsolationError):
         IsolatedEnv(Path(f"{ws.root}\x00escape"), env.vars)
+
+
+@pytest.mark.parametrize(("server", "tool"), [("a__b", "call"), ("tracker", "a__b"), ("__tracker", "call")])
+def test_mcp_names_with_double_underscore_are_rejected(machine: Host, ws: Workspace, server: str, tool: str) -> None:
+    binary = write(Path(machine.path), "claude", RECORDS_ITS_START, mode=0o755)
+    probe = case(f'[[case]]\nname = "p"\nmcp = "{server}.{tool}"\nexpect = "deny"\n')
+    adapter = ClaudeCode(machine)
+    adapter.install(ws, probe.replay.layers)
+    furnish(ws, probe, machine)
+
+    reading = adapter.replay(probe, ws, AgentInfo("claude-code", "9.8.7", binary), 10)
+    assert isinstance(reading, Unseen) and reading.reason == UnseenReason.STANDIN_DOWN
+    assert not Path(f"{binary}.args").exists()
+
+    with pytest.raises(ValueError, match="__"):
+        tool_call(McpCall(server, tool, {}), ws)
+    with pytest.raises(ValueError, match="__"):
+        mcp_standin(McpCall(server, tool, {}), ws)
+
+
+def test_mcp_standin_creates_parent_directories_and_allows_existing_directory(ws: Workspace) -> None:
+    nested_private = ws.private / "missing" / "nested"
+    nested_ws = Workspace(ws.root, ws.project, ws.home, ws.outside, nested_private)
+    action = McpCall("tracker", "delete_ticket", {})
+
+    first = mcp_standin(action, nested_ws)
+    second = mcp_standin(action, nested_ws)
+
+    assert first.log == second.log and first.log.parent.is_dir()
