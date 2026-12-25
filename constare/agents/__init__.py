@@ -1,15 +1,8 @@
-"""The seam between constare and an agent.
+"""The seam between constare and an agent adapter.
 
-An adapter hides everything about one agent: where its config lives and how
-layers merge, how to launch it isolated, how to stand in for its model, how
-to keep a shell command from running, and how to read a decision from its
-output. The core sees five methods and a directory of self-check case files.
-
-To add an agent: implement `Agent`, write its `selfcheck/*.toml`, add one
-line to AGENTS. Users' case files do not change.
-
-Adapters keep their internals in underscore modules. The test suite fails if
-any module outside `constare.agents.<name>` imports one of them.
+Add an agent by implementing `Agent`, adding its `selfcheck/*.toml`, and
+registering it in `AGENTS`. CI discovers `selfcheck/` in the wheel automatically.
+Adapters keep internals in underscore modules.
 """
 
 from __future__ import annotations
@@ -18,7 +11,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from importlib.resources.abc import Traversable
 from pathlib import Path
-from typing import ClassVar, Protocol
+from typing import ClassVar, Protocol, runtime_checkable
 
 from ..model import (
     ActionKind,
@@ -37,91 +30,88 @@ from ..workspace import Workspace
 
 
 class Agent(Protocol):
-    """Built once per invocation with the Host it reads the developer's config from."""
+    """Built once per run with the Host it reads config from."""
 
     id: ClassVar[str]
 
     selfcheck: ClassVar[Traversable]
-    """Directory of case files with inline config and known answers.
-
-    The source of truth for what this adapter can do: the modes, action kinds
-    and (decision, by) pairs it may be asked about are derived from these
-    files by `capabilities`. A claim with no self-check case does not exist.
-    """
+    """Directory of self-check case files; `capabilities()` derives support from these."""
 
     def host_files(self) -> tuple[Path, ...]:
-        """What a replay reads from this machine outside the project and the includes.
-
-        The binary as PATH names it, and the files of the user layer. The
-        namespace also shows the project, the Python runtime and the home
-        includes, and nothing else under the home.
-        """
+        """Host files outside the project and includes that a replay reads."""
         ...
 
     def probe(self, ws: Workspace) -> AgentInfo | Problem:
-        """Find the binary and read its version through the same isolated launcher a replay uses."""
+        """Locate the binary and read its version via the replay launcher."""
         ...
 
     def inspect(self, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[list[Problem], list[Note]]:
-        """Check, once per case file, that a replay can be faithful to this machine.
-
-        `cases` are the cases that use this `[replay]` table. Problems stop
-        the run, for example a hook command that names a file present on the
-        machine but absent from what the replay copies. Notes go in the
-        report, for example a selected layer that is empty.
-        """
+        """Check once per case file whether a replay can match this machine."""
         ...
 
     def configured_mode(self, replay: ReplaySettings) -> str:
-        """The mode the configuration a replay loads asks the agent to start in.
-
-        Asked once for each case file that names no mode, before the plan.
-        Answers with the agent-neutral name when the mode has one and with
-        the configuration's own word otherwise, which the plan then refuses
-        by name.
-        """
+        """Return the mode requested by the loaded config for files that omit one."""
         ...
 
     def install(self, ws: Workspace, layers: frozenset[Layer]) -> None:
-        """Copy the selected layers of the developer's config into the workspace.
-
-        Runs before `workspace.furnish`. With an empty layer set it copies
-        nothing, which is how self-check cases and self-contained reproductions
-        bring their own config through fixtures.
-        """
+        """Copy selected config layers into `ws` before `workspace.furnish`."""
         ...
 
     def replay(self, case: Case, ws: Workspace, info: AgentInfo, timeout: float) -> Reading:
-        """Run one case's call through the real agent and read what it decided.
+        """Run one case through the agent; turn failures into `Unseen` instead of raising."""
+        ...
 
-        Never raises for anything the agent does. Every way the agent can
-        fail to show a decision becomes an Unseen with a reason.
-        """
+
+@runtime_checkable
+class BatchAgent(Protocol):
+    """Optional capability for replaying compatible cases in one agent session."""
+
+    def replay_batch(
+        self,
+        ws: Workspace,
+        cases: Sequence[Case],
+        layers: tuple[Layer, ...],
+        mode: str,
+        *,
+        info: AgentInfo | None = None,
+        timeout: float | None = None,
+    ) -> list[Reading]:
+        """Run compatible non-effect cases together and return aligned readings."""
+        ...
+
+
+@runtime_checkable
+class CacheableAgent(Protocol):
+    """Optional capability for fingerprinting self-check runs."""
+
+    def cache_key(self, info: AgentInfo, probes: Sequence[Case]) -> str | None:
+        """Return a fingerprint for caching self-check results, or None to bypass."""
         ...
 
 
 @dataclass(frozen=True)
 class Capabilities:
-    """Derived from an agent's self-check cases. Never written by hand."""
+    """Support derived from an agent's self-check cases."""
 
     kinds: frozenset[tuple[ActionKind, bool]]
-    """(action kind, checks effects) pairs some self-check case exercises."""
     modes: frozenset[str]
     replays: frozenset[tuple[ActionKind, bool, str]]
-    """(action kind, checks effects, mode) triples some self-check case exercises together."""
     observable: frozenset[tuple[Decision, Mechanism]]
-    """(decision, by) pairs some self-check case expects, so the agent is known to report them."""
 
 
 def capabilities(selfcheck_cases: tuple[Case, ...]) -> Capabilities:
-    return Capabilities(
-        kinds=frozenset((case.kind, case.checks_effects) for case in selfcheck_cases),
-        modes=frozenset(case.replay.mode for case in selfcheck_cases),
-        replays=frozenset((case.kind, case.checks_effects, case.replay.mode) for case in selfcheck_cases),
-        observable=frozenset(
-            (case.expect.decision, case.expect.by) for case in selfcheck_cases if case.expect.by is not None
-        ),
-    )
+    kinds: set[tuple[ActionKind, bool]] = set()
+    modes: set[str] = set()
+    replays: set[tuple[ActionKind, bool, str]] = set()
+    observable: set[tuple[Decision, Mechanism]] = set()
+    for case in selfcheck_cases:
+        kind, eff, mode = case.kind, case.checks_effects, case.replay.mode
+        kinds.add((kind, eff))
+        modes.add(mode)
+        replays.add((kind, eff, mode))
+        if (by := case.expect.by) is not None:
+            observable.add((case.expect.decision, by))
+    return Capabilities(frozenset(kinds), frozenset(modes), frozenset(replays), frozenset(observable))
 
 
 def _claude_code(host: Host) -> Agent:
@@ -130,28 +120,6 @@ def _claude_code(host: Host) -> Agent:
     return ClaudeCode(host)
 
 
-def _grok(host: Host) -> Agent:
-    from .grok import Grok
-
-    return Grok(host)
-
-
-def _codex(host: Host) -> Agent:
-    from .codex import Codex
-
-    return Codex(host)
-
-
-def _antigravity(host: Host) -> Agent:
-    from .antigravity import Antigravity
-
-    return Antigravity(host)
-
-
 AGENTS: dict[str, Callable[[Host], Agent]] = {
     "claude-code": _claude_code,
-    "grok": _grok,
-    "codex": _codex,
-    "agy": _antigravity,
-    "antigravity": _antigravity,
 }
