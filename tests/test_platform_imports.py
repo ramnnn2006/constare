@@ -34,6 +34,35 @@ with tempfile.TemporaryDirectory() as directory:
         assert "requires fcntl" in str(error)
     else:
         raise AssertionError("Runs should explain that locking requires fcntl")
+    assert not (root / "cache").exists()
 """
 
     subprocess.run([sys.executable, "-c", script], cwd=project, check=True, capture_output=True, text=True)
+
+
+def test_runs_fails_clearly_without_creating_cache_when_fcntl_lacks_flock() -> None:
+    project = Path(__file__).resolve().parents[1]
+    script = """
+import sys
+import tempfile
+import types
+from pathlib import Path
+
+sys.modules["fcntl"] = types.ModuleType("fcntl")
+from constare.model import Host
+from constare.workspace import Runs
+
+with tempfile.TemporaryDirectory() as directory:
+    root = Path(directory)
+    host = Host(project=root, home=root, env={"XDG_CACHE_HOME": str(root / "cache")}, path="")
+    try:
+        Runs(host, keep=False).__enter__()
+    except NotImplementedError as error:
+        assert "requires fcntl" in str(error)
+    else:
+        raise AssertionError("Runs should explain that locking requires fcntl")
+    assert not (root / "cache").exists()
+"""
+
+    subprocess.run([sys.executable, "-c", script], cwd=project, check=True, capture_output=True, text=True)
+

@@ -1,9 +1,9 @@
 """Rules about the package's shape that keep an agent process isolated.
 
-Two modules may start processes, the agent's launcher and the namespace, and
-one module may read the environment. Everything else receives what it needs
-as values, so a new code path cannot start the agent with an inherited
-environment by accident.
+Two modules are listed in MAY_START_PROCESSES: `agents/claude_code/_process.py`
+and `containment.py`. One module (`cli.py`) may read the environment.
+Everything else receives what it needs as values, so a new code path cannot
+start the agent with an inherited environment by accident.
 """
 
 from __future__ import annotations
@@ -17,14 +17,14 @@ import pytest
 
 PACKAGE = Path(__file__).resolve().parent.parent / "constare"
 
-MAY_START_PROCESSES = {"process.py", "agents/claude_code/_process.py", "containment.py"}
+MAY_START_PROCESSES = {"agents/claude_code/_process.py", "containment.py"}
 MAY_READ_ENVIRONMENT = {"cli.py"}
 
-PROCESS_MODULES = {"subprocess", "multiprocessing", "pty", "asyncio.subprocess"}
+PROCESS_MODULES = {"subprocess", "multiprocessing", "pty", "asyncio.subprocess", "ctypes", "popen"}
 PROCESS_OS_NAMES = ("system", "popen", "exec", "spawn", "posix_spawn", "fork", "startfile")
 ENVIRONMENT_OS_NAMES = {"environ", "environb", "getenv", "getenvb", "putenv", "unsetenv"}
 ENVIRONMENT_CALLS = {"expanduser", "expandvars", "home", "gettempdir", "getuser"}
-DYNAMIC_CALLS = {"__import__", "eval", "exec"}
+DYNAMIC_CALLS = {"__import__", "eval", "exec", "import_module"}
 AGENT_TEST_MODULES = {
     "test_agent_claude_code.py",
     "test_agent_contained.py",
@@ -62,15 +62,19 @@ def os_names(tree: ast.Module) -> Iterator[str]:
 
 
 def dynamic_calls(tree: ast.Module) -> list[str]:
-    """Calls that can import or run code without a normal import statement."""
-    found = []
+    """Calls or imports that can import or run code without a normal import statement."""
+    found = [
+        f"imports {module} {name}"
+        for module, name in imported(tree)
+        if name in {"__import__", "import_module"}
+    ]
     for node in ast.walk(tree):
         if not isinstance(node, ast.Call):
             continue
         if isinstance(node.func, ast.Name) and node.func.id in DYNAMIC_CALLS:
             found.append(node.func.id)
-        elif isinstance(node.func, ast.Attribute) and node.func.attr == "import_module":
-            found.append("importlib.import_module")
+        elif isinstance(node.func, ast.Attribute) and node.func.attr in DYNAMIC_CALLS:
+            found.append(node.func.attr)
     return found
 
 
@@ -99,7 +103,12 @@ def looked_up(tree: ast.Module, names: set[str]) -> list[str]:
 
 def starts_processes(source: str) -> list[str]:
     tree = _parse(source)
-    found = [f"imports {module}" for module, _ in imported(tree) if module in PROCESS_MODULES]
+    found = [
+        f"imports {module}"
+        for module, name in imported(tree)
+        if any(module == target or module.startswith(f"{target}.") for target in PROCESS_MODULES)
+        or (name is not None and f"{module}.{name}" in PROCESS_MODULES)
+    ]
     found += [f"uses os.{attr}" for attr in os_names(tree) if attr.startswith(PROCESS_OS_NAMES)]
     found += dynamic_calls(tree)
     found += looked_up(tree, set(PROCESS_OS_NAMES))
@@ -166,12 +175,24 @@ def test_adapter_internals_are_imported_only_by_their_own_adapter() -> None:
         "import subprocess",
         "from subprocess import run",
         "import os\nos.system('true')",
+        "import os\nos.popen('true')",
         "import os\nos.execvp('true', ['true'])",
         "from os import posix_spawn",
         "import multiprocessing",
+        "import pty",
+        "from pty import spawn",
+        "import ctypes",
+        "from ctypes import CDLL",
+        "import popen",
+        "from asyncio import subprocess",
         "import importlib\nimportlib.import_module('subprocess')",
+        "from importlib import import_module\nimport_module('subprocess')",
+        "from importlib import import_module as im\nim('subprocess')",
         "__import__('subprocess')",
+        "import builtins\nbuiltins.__import__('subprocess')",
+        "from builtins import __import__ as imp\nimp('subprocess')",
         "import os\ngetattr(os, 'system')",
+        "import os\ngetattr(os, 'popen')",
         "eval('1')",
         "exec('1')",
     ],
@@ -190,6 +211,7 @@ def test_a_module_that_starts_a_process_is_caught(source: str) -> None:
         "import os.path\nos.path.expanduser('~')",
         "from pathlib import Path\nPath('~').expanduser()",
         "__import__('os').environ",
+        "import builtins\nbuiltins.__import__('os').environ",
         "import os\ngetattr(os, 'environ')",
     ],
 )
