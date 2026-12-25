@@ -1,12 +1,22 @@
 from __future__ import annotations
 
+import errno
+import os
 import stat
 from pathlib import Path, PurePosixPath
 
 import pytest
 
-from constare.model import ReplayPath, Root
-from constare.workspace import PLACEHOLDER_CONTENT, Runs, furnish, furnish_all
+from constare.model import ReplayPath, Root, SourcePath
+from constare.workspace import (
+    PLACEHOLDER_CONTENT,
+    Runs,
+    _copy_file,
+    _covered_by_dir_include,
+    _write,
+    furnish,
+    furnish_all,
+)
 
 from .support import case, cases, host, write
 
@@ -217,8 +227,9 @@ def test_furnish_refuses_to_write_through_dangling_or_parent_symlinks(tmp_path: 
         dangling_case = case(
             '[replay]\ninclude = ["scripts"]\n[[case]]\nname = "r"\nread = "scripts/link.txt"\nexpect = "ask"\n'
         )
-        with pytest.raises(OSError):
+        with pytest.raises(OSError) as err:
             furnish(ws1, dangling_case, machine)
+        assert err.value.errno == errno.ELOOP
         assert not victim.exists()
 
         ws2 = runs.new("fixture-parent-sym")
@@ -226,8 +237,9 @@ def test_furnish_refuses_to_write_through_dangling_or_parent_symlinks(tmp_path: 
             '[replay]\ninclude = ["scripts"]\n[fixtures]\n"scripts/sub/pwn.txt" = "bad"\n'
             '[[case]]\nname = "s"\nshell = "ls"\nexpect = "allow"\n'
         )
-        with pytest.raises(OSError):
+        with pytest.raises(OSError) as err:
             furnish(ws2, sym_fixture, machine)
+        assert err.value.errno == errno.ELOOP
         assert not (ext_dir / "pwn.txt").exists()
 
 
@@ -299,8 +311,8 @@ def test_runs_closes_lock_fd_if_flock_fails(tmp_path: Path, monkeypatch: pytest.
         if calls == 2:
             raise OSError("simulated flock failure")
 
-    monkeypatch.setattr(workspace.os, "open", track_open)
-    monkeypatch.setattr(workspace.os, "close", track_close)
+    monkeypatch.setattr(os, "open", track_open)
+    monkeypatch.setattr(os, "close", track_close)
     monkeypatch.setattr(workspace, "_flock", fail_second_flock)
 
     runs = Runs(host(tmp_path), keep=False)
@@ -315,8 +327,6 @@ def test_runs_closes_lock_fd_if_flock_fails(tmp_path: Path, monkeypatch: pytest.
 def test_runs_removes_invocation_dir_if_lock_open_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     import os
 
-    from constare import workspace
-
     real_open = os.open
     calls = 0
 
@@ -328,13 +338,13 @@ def test_runs_removes_invocation_dir_if_lock_open_fails(tmp_path: Path, monkeypa
         dir_fd: int | None = None,
     ) -> int:
         nonlocal calls
-        if os.fspath(path).endswith(".lock"):
+        if os.fsdecode(path).endswith(".lock"):
             calls += 1
             if calls == 2:
                 raise OSError("simulated lock open failure")
         return real_open(path, flags, mode, dir_fd=dir_fd)
 
-    monkeypatch.setattr(workspace.os, "open", fail_second_open)
+    monkeypatch.setattr(os, "open", fail_second_open)
 
     runs = Runs(host(tmp_path), keep=False)
     with pytest.raises(OSError, match="simulated lock open failure"), runs:
@@ -351,7 +361,260 @@ def test_runs_refuses_to_follow_a_symlinked_lock_file(tmp_path: Path) -> None:
     target = tmp_path / "victim_lock"
     (runs_dir / ".lock").symlink_to(target)
 
-    with pytest.raises(OSError), Runs(machine, keep=False):
+    with pytest.raises(OSError) as err, Runs(machine, keep=False):
         pass
+    assert err.value.errno == errno.ELOOP
 
     assert not target.exists()
+
+
+def test_runs_rejects_fifo_lock_files(tmp_path: Path) -> None:
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo not available")
+    machine = host(tmp_path)
+    runs_dir = tmp_path / "cache" / "constare" / "runs"
+    runs_dir.mkdir(parents=True)
+    os.mkfifo(runs_dir / ".lock")
+
+    with pytest.raises(OSError) as err, Runs(machine, keep=False):
+        pass
+    assert err.value.errno == errno.EINVAL
+
+    (runs_dir / ".lock").unlink()
+    dead_dir = runs_dir / "dead-fifo"
+    dead_dir.mkdir()
+    os.mkfifo(dead_dir / ".lock")
+    with Runs(machine, keep=False):
+        assert dead_dir.exists()
+
+
+def test_runs_guards_double_enter_new_before_enter_and_exit_clears_lock(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from constare import workspace
+
+    runs = Runs(host(tmp_path), keep=False)
+    with pytest.raises(RuntimeError):
+        runs.new("early")
+
+    with runs, pytest.raises(RuntimeError):
+        runs.__enter__()
+
+    failing = Runs(host(tmp_path), keep=False)
+    failing.__enter__()
+
+    def boom(path: Path) -> None:
+        raise OSError("rmtree boom")
+
+    monkeypatch.setattr(workspace, "_rmtree", boom)
+    with pytest.raises(OSError, match="rmtree boom"):
+        failing.__exit__(None, None, None)
+    assert failing._lock is None
+
+
+def test_runs_removes_readonly_subdirs_on_exit_and_dead_sweep(tmp_path: Path) -> None:
+    runs_dir = tmp_path / "cache" / "constare" / "runs"
+    dead = runs_dir / "dead-ro"
+    write(dead, ".lock", "")
+    for name, mode in (("sub555", 0o555), ("sub111", 0o111), ("sub000", 0o000)):
+        sub = dead / name
+        write(sub, "locked.txt", "x")
+        sub.chmod(mode)
+
+    with Runs(host(tmp_path), keep=False) as runs:
+        assert not dead.exists()
+        ws = runs.new("ro")
+        for name, mode in (("ro555", 0o555), ("ro111", 0o111), ("ro000", 0o000)):
+            ro_sub = ws.project / name
+            write(ro_sub, "file.txt", "x")
+            ro_sub.chmod(mode)
+
+    assert not runs.directory.exists()
+
+
+def test_runs_enter_rollback_does_not_mask_original_error(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from constare import workspace
+
+    def fail_lock_open(path: Path, *, create: bool) -> int:
+        if path.parent != workspace.runs_dir(host(tmp_path)):
+            raise OSError("original lock error")
+        return os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+
+    def fail_rmtree(path: Path) -> None:
+        raise OSError("cleanup boom")
+
+    monkeypatch.setattr(workspace, "_open_lock", fail_lock_open)
+    monkeypatch.setattr(workspace, "_rmtree", fail_rmtree)
+    with pytest.raises(OSError, match="original lock error"), Runs(host(tmp_path), keep=False):
+        pass
+
+
+def test_copy_file_rejects_fifo_without_blocking(tmp_path: Path) -> None:
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo not available")
+    fifo = tmp_path / "pipe"
+    os.mkfifo(fifo)
+    dst = tmp_path / "out"
+    with pytest.raises(OSError) as err:
+        _copy_file(str(fifo), str(dst))
+    assert err.value.errno == errno.EINVAL
+    assert not dst.exists()
+
+
+def test_runs_dead_sweep_skips_symlink_dirs_nonblocking_errors_and_replaced_locks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from constare import workspace
+
+    runs_dir = tmp_path / "cache" / "constare" / "runs"
+    runs_dir.mkdir(parents=True)
+    external = tmp_path / "external_run"
+    write(external, ".lock", "")
+    write(external, "keep.txt", "safe")
+    (runs_dir / "sym-run").symlink_to(external)
+
+    dead = runs_dir / "dead-oserr"
+    write(dead, ".lock", "")
+    write(dead, "keep.txt", "safe")
+
+    real_flock = workspace._flock
+    calls = 0
+
+    def fail_dead_flock(fd: int, *, nonblocking: bool = False) -> None:
+        nonlocal calls
+        calls += 1
+        if nonblocking:
+            raise OSError(errno.EACCES, "denied")
+        real_flock(fd, nonblocking=nonblocking)
+
+    monkeypatch.setattr(workspace, "_flock", fail_dead_flock)
+    with Runs(host(tmp_path), keep=False):
+        assert (external / "keep.txt").read_text() == "safe"
+        assert (dead / "keep.txt").read_text() == "safe"
+
+    monkeypatch.setattr(workspace, "_flock", real_flock)
+    swapped = runs_dir / "dead-swapped"
+    write(swapped, ".lock", "")
+    write(swapped, "keep.txt", "safe")
+    real_fstat = os.fstat
+
+    def fake_fstat(fd: int) -> os.stat_result:
+        st = real_fstat(fd)
+        return os.stat_result((*st[:1], st.st_ino + 9999, *st[2:]))
+
+    monkeypatch.setattr(os, "fstat", fake_fstat)
+    workspace._delete_if_dead(swapped)
+    assert (swapped / "keep.txt").read_text() == "safe"
+
+
+def test_furnish_all_empty_cases_is_a_noop(tmp_path: Path) -> None:
+    machine = host(tmp_path)
+    with Runs(machine, keep=False) as runs:
+        ws = runs.new("empty")
+        furnish_all(ws, (), machine)
+        assert list(ws.project.iterdir()) == []
+
+
+def test_covered_by_dir_include_checks_later_parents_after_symlink(tmp_path: Path) -> None:
+    real_sub = tmp_path / "real_sub"
+    write(real_sub, "item.txt", "ok")
+    (tmp_path / "a").mkdir()
+    (tmp_path / "a" / "sub").symlink_to(real_sub)
+    parents = (
+        SourcePath(Root.PROJECT, PurePosixPath("a")),
+        SourcePath(Root.PROJECT, PurePosixPath("a/sub")),
+    )
+    target = SourcePath(Root.PROJECT, PurePosixPath("a/sub/item.txt"))
+    assert _covered_by_dir_include(target, parents, tmp_path) is True
+
+
+def test_furnish_copy_tree_refuses_dst_symlink_dir_and_handles_duplicate_symlinks(tmp_path: Path) -> None:
+    machine = host(tmp_path)
+    write(machine.project, "scripts/sub/pwn.txt", "bad")
+    ext_dir = tmp_path / "ext"
+    ext_dir.mkdir()
+    with Runs(machine, keep=False) as runs:
+        ws = runs.new("dst-sym")
+        (ws.project / "scripts").mkdir()
+        (ws.project / "scripts" / "sub").symlink_to(ext_dir)
+        with pytest.raises(OSError) as err:
+            furnish(
+                ws,
+                case('[replay]\ninclude = ["scripts"]\n[[case]]\nname = "a"\nshell = "ls"\nexpect = "allow"\n'),
+                machine,
+            )
+        assert err.value.errno == errno.ELOOP
+        assert not (ext_dir / "pwn.txt").exists()
+
+    write(machine.project, "links/ok.txt", "ok")
+    (machine.project / "links" / "dup").symlink_to("ok.txt")
+    inc_case = case('[replay]\ninclude = ["links"]\n[[case]]\nname = "a"\nshell = "ls"\nexpect = "allow"\n')
+    with Runs(machine, keep=False) as runs:
+        ws = runs.new("dup-sym")
+        furnish(ws, inc_case, machine)
+        furnish(ws, inc_case, machine)
+        assert (ws.project / "links" / "dup").readlink() == Path("ok.txt")
+
+        (ws.project / "links" / "dup").unlink()
+        (ws.project / "links" / "dup").symlink_to("other.txt")
+        with pytest.raises(OSError) as err:
+            furnish(ws, inc_case, machine)
+        assert err.value.errno == errno.ELOOP
+
+
+def test_copy_file_rejects_dir_or_symlink_dst_and_preserves_dst_on_src_error(tmp_path: Path) -> None:
+    src = write(tmp_path, "src.txt", "new")
+    existing_dir = tmp_path / "dir"
+    existing_dir.mkdir()
+    sym_to_dir = tmp_path / "sym_dir"
+    sym_to_dir.symlink_to(existing_dir)
+
+    with pytest.raises(OSError) as err:
+        _copy_file(str(src), str(sym_to_dir))
+    assert err.value.errno == errno.ELOOP
+
+    with pytest.raises(IsADirectoryError):
+        _copy_file(str(src), str(existing_dir))
+
+    dst = write(tmp_path, "dst.txt", "keep")
+    with pytest.raises(FileNotFoundError):
+        _copy_file(str(tmp_path / "missing.txt"), str(dst))
+    assert dst.read_text() == "keep"
+
+
+def test_write_uses_lf_mode_0600_and_closes_fd_if_fdopen_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    out = tmp_path / "out.txt"
+    _write(tmp_path, out, "a\nb\n")
+    assert out.read_bytes() == b"a\nb\n"
+    assert stat.S_IMODE(out.stat().st_mode) & 0o077 == 0
+
+    closed: list[int] = []
+    real_close = os.close
+
+    def track_close(fd: int) -> None:
+        closed.append(fd)
+        real_close(fd)
+
+    def fail_fdopen(*args: object, **kwargs: object) -> object:
+        raise RuntimeError("fdopen failed")
+
+    monkeypatch.setattr(os, "close", track_close)
+    monkeypatch.setattr(os, "fdopen", fail_fdopen)
+    with pytest.raises(RuntimeError, match="fdopen failed"):
+        _write(tmp_path, tmp_path / "fail.txt", "x")
+    assert len(closed) == 1
+
+
+def test_exists_does_not_follow_symlinked_parents(tmp_path: Path) -> None:
+    ext = tmp_path / "ext"
+    write(ext, "secret.txt", "nope")
+    inside = ReplayPath(Root.PROJECT, PurePosixPath("sub/secret.txt"))
+    leaf = ReplayPath(Root.PROJECT, PurePosixPath("link.txt"))
+    with Runs(host(tmp_path), keep=False) as runs:
+        ws = runs.new("exists-sym")
+        (ws.project / "sub").symlink_to(ext)
+        (ws.project / "link.txt").symlink_to(tmp_path / "missing")
+        assert ws.exists([inside, leaf]) == {inside: False, leaf: True}
+
