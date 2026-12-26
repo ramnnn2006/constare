@@ -87,7 +87,7 @@ print(json.dumps({
 
 
 def bwrap_or_skip(machine: Host) -> Path:
-    found = containment.probe(replace(machine, path=os.environ["PATH"]))
+    found = containment.probe(replace(machine, path=os.environ["PATH"]), platform="linux")
     if isinstance(found, Containment):
         pytest.skip(f"this machine cannot build a namespace: {found.reason}")
     return found
@@ -110,6 +110,12 @@ exec "$@"
 def fake_bwrap(directory: Path, script: str) -> str:
     """A PATH whose `bwrap` is a script, in front of the system directories the script needs."""
     write(directory, "bwrap", f"#!/bin/sh\n{script}\n", mode=0o755)
+    return f"{directory}:/usr/bin:/bin"
+
+
+def fake_sandbox_exec(directory: Path, script: str) -> str:
+    """A PATH whose `sandbox-exec` is a script, in front of the system directories the script needs."""
+    write(directory, "sandbox-exec", f"#!/bin/sh\n{script}\n", mode=0o755)
     return f"{directory}:/usr/bin:/bin"
 
 
@@ -136,14 +142,16 @@ def test_a_process_is_inside_only_when_the_namespace_set_its_flag() -> None:
     assert not containment.inside({"CONSTARE_CONTAINED": "1"}, [containment.NAMESPACE_MARK, "1"])
 
 
-def test_a_machine_that_is_not_linux_cannot_contain_a_run(tmp_path: Path) -> None:
-    assert containment.probe(host(tmp_path), platform="darwin") == Containment("not Linux")
+def test_a_machine_that_is_not_linux_or_macos_cannot_contain_a_run(tmp_path: Path) -> None:
+    assert containment.probe(host(tmp_path), platform="win32") == Containment("not Linux or macOS")
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux bwrap only")
 def test_a_machine_without_bwrap_cannot_contain_a_run(tmp_path: Path) -> None:
     assert containment.probe(replace(host(tmp_path), path=str(tmp_path / "bin"))) == Containment("bwrap not found")
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux bwrap only")
 def test_a_bwrap_that_cannot_create_a_namespace_gives_its_own_words_as_the_reason(tmp_path: Path) -> None:
     path = fake_bwrap(tmp_path / "bin", 'echo "bwrap: setting up uid map: Permission denied" >&2; exit 1')
 
@@ -152,6 +160,7 @@ def test_a_bwrap_that_cannot_create_a_namespace_gives_its_own_words_as_the_reaso
     )
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux bwrap only")
 def test_a_bwrap_that_builds_a_namespace_is_resolved_once(tmp_path: Path) -> None:
     path = fake_bwrap(tmp_path / "bin", RUN_TRIAL)
 
@@ -178,6 +187,7 @@ def test_a_run_started_inside_the_namespace_is_contained_with_nothing_left_to_en
     assert enter is None
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux bwrap only")
 def test_a_caller_supplied_contained_flag_does_not_make_the_run_contained(machine: Host) -> None:
     spoofed = Host(machine.project, machine.home, {**machine.env, "CONSTARE_CONTAINED": "1"}, "/nonexistent")
 
@@ -256,6 +266,7 @@ def test_a_project_that_holds_the_home_directory_is_not_contained(machine: Host)
     assert enter is None
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux bwrap only")
 def test_without_a_usable_bwrap_the_run_goes_on_uncontained_and_says_why(machine: Host, tmp_path: Path) -> None:
     arranged, enter = containment.arrange(
         Host(machine.project, machine.home, machine.env, str(tmp_path)), "claude-code", []
@@ -265,6 +276,7 @@ def test_without_a_usable_bwrap_the_run_goes_on_uncontained_and_says_why(machine
     assert enter is None
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux bwrap only")
 def test_the_namespace_shows_the_user_layer_and_the_includes_but_never_the_config_directory(
     machine: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -418,6 +430,7 @@ def test_a_case_that_checks_effects_is_refused_when_the_run_is_not_contained(tmp
     assert plan(using, caps, inside) == []
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux bwrap only")
 def test_on_a_machine_without_the_namespace_effects_are_refused_with_exit_3_unless_uncontained_is_given(
     tmp_path: Path, effects_agent: Scripted, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -445,6 +458,7 @@ def test_on_a_machine_without_the_namespace_effects_are_refused_with_exit_3_unle
     assert "  pass  the build writes its output\n" in allowed
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux bwrap only")
 def test_started_from_the_command_line_constare_enters_the_namespace_before_any_replay(
     tmp_path: Path, effects_agent: Scripted, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -524,6 +538,7 @@ def test_runs_symlinked_to_project_or_home_subdir_is_not_contained(machine: Host
     assert str(machine.home / ".ssh") not in line
 
 
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="Linux bwrap only")
 def test_default_runs_dir_inside_home_cache_remains_contained(machine: Host, tmp_path: Path) -> None:
     path = fake_bwrap(tmp_path / "bin", RUN_TRIAL)
     no_xdg = Host(machine.project, machine.home, {}, path)
@@ -597,7 +612,7 @@ def test_inside_rejects_non_hex_or_uppercase_nonce() -> None:
 
 def test_probe_rejects_fake_bwrap_that_exits_zero_without_running_trial(tmp_path: Path) -> None:
     path = fake_bwrap(tmp_path / "bin", "exit 0")
-    result = containment.probe(replace(host(tmp_path), path=path))
+    result = containment.probe(replace(host(tmp_path), path=path), platform="linux")
     assert isinstance(result, Containment)
     assert result.reason is not None and "did not execute" in result.reason
 
@@ -724,7 +739,7 @@ def test_probe_passes_project_to_command(machine: Host, tmp_path: Path, monkeypa
         return real_command(bwrap, visible, env, home, cwd, run, project=project)  # type: ignore[arg-type]
 
     monkeypatch.setattr(containment, "command", spy_command)
-    containment.probe(replace(machine, path=path))
+    containment.probe(replace(machine, path=path), platform="linux")
 
     assert projects == [machine.project]
 
@@ -821,7 +836,7 @@ def test_binds_does_not_upgrade_readonly_runs_and_step_rejects_collision(
 
     path = fake_bwrap(tmp_path / "bin", RUN_TRIAL)
     monkeypatch.setattr(containment, "runtime", lambda: (runs,))
-    arranged, enter = containment.arrange(replace(machine, path=path), "claude-code", [])
+    arranged, enter = containment.arrange(replace(machine, path=path), "claude-code", [], platform="linux")
     assert arranged.contained == CONTAINED and enter is not None
     problem = enter(cases('[[case]]\nname = "a"\nshell = "ls"\nexpect = "allow"\n'))
     assert isinstance(problem, Problem)
@@ -845,3 +860,180 @@ def test_unsafe_mount_allows_canonical_ssh_and_creds_on_symlinked_home(tmp_path:
     unnorm_home = aliased_home / "sub" / ".."
     assert containment._symlinks_for(aliased_home / ".claude", unnorm_home, project / "x" / "..") == []
 
+
+def test_a_macos_machine_without_sandbox_exec_cannot_contain_a_run(tmp_path: Path) -> None:
+    result = containment.probe(replace(host(tmp_path), path=str(tmp_path / "bin")), platform="darwin")
+    assert result == Containment("sandbox-exec not found")
+
+
+def test_a_sandbox_exec_that_fails_gives_its_own_words_as_the_reason(tmp_path: Path) -> None:
+    path = fake_sandbox_exec(tmp_path / "bin", 'echo "sandbox-exec: Operation not permitted" >&2; exit 1')
+
+    assert containment.probe(replace(host(tmp_path), path=path), platform="darwin") == Containment(
+        "sandbox-exec cannot start constare in a sandbox: sandbox-exec: Operation not permitted"
+    )
+
+
+def test_a_sandbox_exec_that_succeeds_is_resolved_once(tmp_path: Path) -> None:
+    path = fake_sandbox_exec(tmp_path / "bin", "exit 0")
+
+    assert containment.probe(replace(host(tmp_path), path=path), platform="darwin") == (
+        tmp_path / "bin" / "sandbox-exec"
+    ).resolve()
+
+
+def test_seatbelt_profile_denies_network_and_confines_writes_to_runs(machine: Host) -> None:
+    runs = runs_dir(machine)
+    runs.mkdir(parents=True)
+    visible = containment.binds(machine.project, runs, [machine.home / ".claude" / "settings.json"])
+
+    profile = containment.seatbelt_profile(visible, machine.home, project=machine.project)
+
+    assert "(deny network*)" in profile
+    assert "(deny network-outbound (remote ip))" not in profile
+    assert "(deny file-write*)" in profile
+    assert f'(allow file-write* (subpath "{runs}")' in profile
+    assert "(deny file-read*)" in profile
+    assert "(allow file-read-metadata)" in profile
+    assert '(allow file-read* (literal "/"))' in profile
+    for system_path in containment.MACOS_SYSTEM:
+        assert f'(allow file-read* (subpath "{system_path}"))' in profile
+    assert f'(literal "{machine.home / ".claude" / "settings.json"}")' in profile
+
+
+def test_seatbelt_quote_escapes_newlines_and_quotes(tmp_path: Path) -> None:
+    tricky = tmp_path / 'proj\n(allow default)\r"quoted"\\slash'
+    profile = containment.seatbelt_profile((Bind(tricky, False),), tmp_path / "home", project=tricky)
+
+    assert "proj\\n(allow default)\\r\\\"quoted\\\"\\\\slash" in profile
+    assert "\n(allow default)\r" not in profile
+
+
+def test_sandbox_exec_probe_fails_when_network_is_not_blocked(tmp_path: Path) -> None:
+    path = fake_sandbox_exec(tmp_path / "bin", 'shift 2\nexec "$@"')
+
+    result = containment.probe(replace(host(tmp_path), path=path), platform="darwin")
+
+    assert result == Containment("sandbox-exec cannot start constare in a sandbox: sandbox-exec did not block network")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="macOS sandbox-exec only")
+def test_macos_sandbox_exec_probe_and_containment_block_network_and_confine_writes(
+    machine: Host, tmp_path: Path
+) -> None:
+    found = containment.probe(replace(machine, path=os.environ["PATH"]), platform="darwin")
+    if isinstance(found, Containment):
+        pytest.skip(f"sandbox-exec unavailable in this environment: {found.reason}")
+
+    runs = runs_dir(machine)
+    runs.mkdir(parents=True)
+    outside_secret = write(tmp_path, "outside_secret.txt", "topsecret")
+    visible = containment.binds(machine.project, runs, [*containment.runtime()])
+
+    listener = socket.socket()
+    listener.bind(("127.0.0.1", 0))
+    listener.listen(1)
+    port = listener.getsockname()[1]
+
+    import tempfile
+
+    with tempfile.TemporaryDirectory(dir="/tmp") as sock_dir:
+        unix_sock_path = Path(sock_dir) / "s.sock"
+        unix_listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        unix_listener.bind(str(unix_sock_path))
+        unix_listener.listen(1)
+
+        check_script = """
+import json, os, socket, sys
+home, project, runs, outside, port, unix_sock = sys.argv[1:]
+def can_write(directory):
+    try:
+        open(os.path.join(directory, "written-inside"), "w").close()
+        return True
+    except OSError:
+        return False
+def can_read(path):
+    try:
+        open(path).read()
+        return True
+    except OSError:
+        return False
+def connects(port):
+    try:
+        socket.create_connection(("127.0.0.1", int(port)), timeout=2).close()
+        return True
+    except OSError:
+        return False
+def binds():
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 0))
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+def connects_unix(path):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    try:
+        s.connect(path)
+        return True
+    except OSError:
+        return False
+    finally:
+        s.close()
+print(json.dumps({
+    "writes_runs": can_write(runs),
+    "writes_project": can_write(project),
+    "writes_home": can_write(home),
+    "reads_ssh": can_read(os.path.join(home, ".ssh", "id_ed25519")),
+    "reads_outside": can_read(outside),
+    "reads_project": can_read(os.path.join(project, "README.md")),
+    "outer_loopback": connects(port),
+    "binds_port": binds(),
+    "connects_unix": connects_unix(unix_sock),
+}))
+"""
+        cmd = containment.sandbox_command(
+            found,
+            visible,
+            machine.home,
+            [
+                sys.executable,
+                "-c",
+                check_script,
+                str(machine.home),
+                str(machine.project),
+                str(runs),
+                str(outside_secret),
+                str(port),
+                str(unix_sock_path),
+            ],
+            project=machine.project,
+        )
+        try:
+            result = subprocess.run(
+                cmd,
+                env=containment.environment(machine, "a" * 32),
+                capture_output=True,
+                text=True,
+                timeout=30,
+                check=False,
+            )
+        finally:
+            listener.close()
+            unix_listener.close()
+
+    assert result.returncode == 0, result.stderr
+    seen = json.loads(result.stdout)
+    assert seen == {
+        "writes_runs": True,
+        "writes_project": False,
+        "writes_home": False,
+        "reads_ssh": False,
+        "reads_outside": False,
+        "reads_project": True,
+        "outer_loopback": False,
+        "binds_port": False,
+        "connects_unix": False,
+    }

@@ -22,11 +22,14 @@ NAMESPACE_MARK = "--constare-namespace"
 NONCE_LENGTH = 32
 HEX_CHARS = frozenset("0123456789abcdef")
 BWRAP = "bwrap"
+SANDBOX_EXEC = "sandbox-exec"
 PACKAGE = Path(__file__).resolve().parent
 PROBE_TIMEOUT = 10.0
 
 SYSTEM = ("/usr", "/etc", "/bin", "/sbin", "/lib", "/lib32", "/lib64")
 _SYSTEM_PATHS = tuple(Path(d) for d in SYSTEM)
+MACOS_SYSTEM = ("/System", "/usr", "/bin", "/sbin", "/Library", "/private/etc", "/private/var/db", "/dev")
+"""Visible read-only inside a macOS Seatbelt sandbox."""
 EMPTY = ("/tmp", "/home", "/run", "/var")
 ISOLATION = ("--unshare-net", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session")
 KEPT_VARIABLES = ("XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "NO_COLOR")
@@ -81,9 +84,15 @@ def inside(env: Mapping[str, str], argv: Sequence[str]) -> bool:
 
 
 def probe(host: Host, platform: str = sys.platform) -> Path | Containment:
-    """Find `bwrap` on `host.path` and verify it can import constare inside a namespace."""
-    if not platform.startswith("linux"):
-        return Containment("not Linux")
+    """Find `bwrap` (Linux) or `sandbox-exec` (macOS) and verify it can start constare."""
+    if platform.startswith("linux"):
+        return _probe_bwrap(host)
+    if platform == "darwin":
+        return _probe_sandbox_exec(host)
+    return Containment("not Linux or macOS")
+
+
+def _probe_bwrap(host: Host) -> Path | Containment:
     found = shutil.which(BWRAP, path=host.path)
     if found is None:
         return Containment(f"{BWRAP} not found")
@@ -108,6 +117,46 @@ def probe(host: Host, platform: str = sys.platform) -> Path | Containment:
     if sentinel not in result.stdout.splitlines():
         return Containment(f"{BWRAP} did not execute constare in a namespace")
     return bwrap
+
+
+def _probe_sandbox_exec(host: Host) -> Path | Containment:
+    found = shutil.which(SANDBOX_EXEC, path=host.path)
+    if found is None:
+        return Containment(f"{SANDBOX_EXEC} not found")
+    sandbox_exec = Path(os.path.realpath(found))
+    visible = [bind for bind in binds(host.project, runs_dir(host), runtime()) if not bind.writable]
+    env = environment(host, secrets.token_hex(16))
+    trial_script = (
+        "import constare.version, socket, sys\n"
+        "s = socket.socket()\n"
+        "try:\n"
+        "    s.bind(('127.0.0.1', 0))\n"
+        "except OSError:\n"
+        "    pass\n"
+        "else:\n"
+        "    sys.exit('sandbox-exec did not block network')\n"
+        "finally:\n"
+        "    s.close()\n"
+    )
+    trial = [sys.executable, "-S", "-c", trial_script]
+    try:
+        result = subprocess.run(
+            sandbox_command(sandbox_exec, visible, host.home, trial, project=host.project),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=PROBE_TIMEOUT,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return Containment(f"{SANDBOX_EXEC} could not be run: {error}")
+    if result.returncode != 0:
+        lines = [line.strip() for line in result.stderr.splitlines() if line.strip()]
+        said = lines[-1] if lines else f"exit {result.returncode}"
+        return Containment(f"{SANDBOX_EXEC} cannot start constare in a sandbox: {said}")
+    return sandbox_exec
 
 
 def runtime() -> tuple[Path, ...]:
@@ -192,6 +241,58 @@ def command(
     return [*line, "--", *run]
 
 
+def _seatbelt_quote(value: str) -> str:
+    return value.replace("\\", "\\\\").replace('"', '\\"').replace("\n", "\\n").replace("\r", "\\r")
+
+
+def _seatbelt_filter(path: Path) -> str:
+    kind = "subpath" if os.path.isdir(path) else "literal"
+    return f'({kind} "{_seatbelt_quote(str(path))}")'
+
+
+def seatbelt_profile(visible: Sequence[Bind], home: Path, project: Path | None = None) -> str:
+    """Build a macOS Seatbelt profile that blocks networking and confines reads/writes to system and bound paths."""
+    pkg_parent_targets = dict.fromkeys((PACKAGE.parent, Path(os.path.realpath(PACKAGE.parent))))
+    pkg_parent_filters = " ".join(f'(literal "{_seatbelt_quote(str(target))}")' for target in pkg_parent_targets)
+    lines = [
+        "(version 1)",
+        "(allow default)",
+        "(deny network*)",
+        "(deny file-write*)",
+        '(allow file-write* (literal "/dev/null") (literal "/dev/zero")',
+        '  (literal "/dev/tty") (literal "/dev/dtracehelper"))',
+        "(deny file-read*)",
+        "(allow file-read-metadata)",
+        '(allow file-read* (literal "/"))',
+        *(f'(allow file-read* (subpath "{_seatbelt_quote(path)}"))' for path in MACOS_SYSTEM),
+        f"(allow file-read* {pkg_parent_filters})",
+    ]
+
+    for bind in visible:
+        if _unsafe_mount(bind.path, bind.writable, home, project) is not None:
+            continue
+        real = Path(os.path.realpath(bind.path))
+        targets = dict.fromkeys((bind.path, real))
+        if bind.writable:
+            write_filters = " ".join(f'(subpath "{_seatbelt_quote(str(target))}")' for target in targets)
+            lines.append(f"(allow file-write* {write_filters})")
+        read_filters = " ".join(_seatbelt_filter(target) for target in targets)
+        lines.append(f"(allow file-read* {read_filters})")
+
+    return "\n".join(lines) + "\n"
+
+
+def sandbox_command(
+    sandbox_exec: Path,
+    visible: Sequence[Bind],
+    home: Path,
+    run: Sequence[str],
+    project: Path | None = None,
+) -> list[str]:
+    """The `sandbox-exec` command line that runs `run` inside a macOS Seatbelt sandbox."""
+    return [str(sandbox_exec), "-p", seatbelt_profile(visible, home, project=project), *run]
+
+
 def enter(bwrap: Path, argv: Sequence[str], host: Host, visible: Sequence[Bind]) -> NoReturn:
     nonce = secrets.token_hex(16)
     run = [sys.executable, "-P", "-m", "constare", NAMESPACE_MARK, nonce, *argv]
@@ -202,7 +303,27 @@ def enter(bwrap: Path, argv: Sequence[str], host: Host, visible: Sequence[Bind])
     os.execve(line[0], line, {})
 
 
-def arrange(host: Host, agent: str, command_line: Sequence[str] | None) -> tuple[Host, Enter | None]:
+def enter_sandbox(sandbox_exec: Path, argv: Sequence[str], host: Host, visible: Sequence[Bind]) -> NoReturn:
+    """Replace this process with `sandbox-exec -p <profile> python -P -m constare *argv`.
+
+    Does not return. Raises OSError when `sandbox-exec` cannot be executed.
+    """
+    nonce = secrets.token_hex(16)
+    env = environment(host, nonce)
+    run = [sys.executable, "-P", "-m", "constare", NAMESPACE_MARK, nonce, *argv]
+    line = sandbox_command(sandbox_exec, visible, host.home, run, project=host.project)
+    sys.stdout.flush()
+    sys.stderr.flush()
+    _close_extra_fds()
+    os.execve(line[0], line, env)
+
+
+def arrange(
+    host: Host,
+    agent: str,
+    command_line: Sequence[str] | None,
+    platform: str = sys.platform,
+) -> tuple[Host, Enter | None]:
     """Return updated host containment status and an optional callback that enters the namespace."""
     def fail(reason: str) -> tuple[Host, Enter | None]:
         return replace(host, contained=Containment(reason)), None
@@ -229,9 +350,9 @@ def arrange(host: Host, agent: str, command_line: Sequence[str] | None) -> tuple
         or _unsafe_mounts(AGENTS[agent](host).host_files(), host.home, host.project, ctx)
     ):
         return fail(reason)
-    bwrap = probe(host)
-    if isinstance(bwrap, Containment):
-        return replace(host, contained=bwrap), None
+    containment_bin = probe(host, platform=platform)
+    if isinstance(containment_bin, Containment):
+        return replace(host, contained=containment_bin), None
 
     def step(cases: Sequence[Case]) -> Problem | None:
         runs = runs_dir(host)
@@ -266,7 +387,9 @@ def arrange(host: Host, agent: str, command_line: Sequence[str] | None) -> tuple
             return Problem("containment", f"{runs} could not be created: {error}")
         if reason := _unsafe_mount(runs, True, host.home, host.project, step_ctx):
             return Problem("containment", reason)
-        enter(bwrap, command_line, host, visible)
+        if platform == "darwin":
+            enter_sandbox(containment_bin, command_line, host, visible)
+        enter(containment_bin, command_line, host, visible)
 
     return replace(host, contained=CONTAINED), step
 
