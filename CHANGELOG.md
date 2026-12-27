@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Name each empty case file when the selected files contain no cases.
+
 ## 0.2.0 - 2026-12-27
 
 - Removed the simulated `grok`, `codex`, and `antigravity` (`agy`) adapters and `constare.policy`; only `claude-code` ships now.
