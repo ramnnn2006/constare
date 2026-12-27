@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import json
 from pathlib import Path, PurePosixPath
 
+from constare.judge import judge
 from constare.model import (
     AgentInfo,
     Case,
@@ -28,7 +30,7 @@ from constare.model import (
     Unseen,
     UnseenReason,
 )
-from constare.report import MARK, STATUS, human, sanitize
+from constare.report import MARK, STATUS, human, machine, sanitize
 
 from .support import cases
 
@@ -228,6 +230,25 @@ def test_a_newline_stays_on_its_labeled_row_and_one_probe_is_singular() -> None:
     assert "call      shell  echo one\\necho two\\n" in text
     assert "effect    output ready: not ready\\nline two\\n" in text
     assert "hooks     guard.sh\\necho more exited 0" in text
+
+
+def test_long_output_mismatch_is_shortened_only_in_the_human_report() -> None:
+    (probe,) = cases('[[case]]\nname = "build"\nshell = "make"\nexpect = "allow"\neffects = { output = "ready" }\n')
+    for output, preview in (
+        ("x" * 300, "x" * 300),
+        ("x" * 200_000, "x" * 297 + "..."),
+        ("a\n" * 100_000, "a\\n" * 99 + "..."),
+    ):
+        reading = Seen(Decision.ALLOW, Mechanism.RULE, None, (), ToolResult(True, output))
+        verdict = judge(probe, reading, {}, 0.1)
+        report = Report("0.1.0", AGENT, Path("/src"), SelfCheck(1, ()), (), (verdict,), 0.1)
+
+        row = next(line for line in human(report, color=False).splitlines() if line.lstrip().startswith("effect "))
+        assert len(row) == len("      effect    output ready: ") + len(preview)
+        assert row == f"      effect    output ready: {preview}"
+        entry = json.loads(machine(report))["cases"][0]
+        assert entry["mismatches"][0]["observed"] == output
+        assert entry["observed"]["result"]["text"] == output
 
 
 def test_a_failed_self_check_shows_each_probe_and_what_to_do() -> None:

@@ -24,6 +24,7 @@ from .model import (
     Layer,
     McpCall,
     Mechanism,
+    Mismatch,
     NotRun,
     Outcome,
     Passed,
@@ -38,6 +39,7 @@ from .model import (
 )
 
 LABEL_WIDTH = 10
+OUTPUT_LIMIT = 300
 INDENT = "      "
 RED, GREEN, YELLOW, RESET = "\033[31m", "\033[32m", "\033[33m", "\033[0m"
 COLORS = {"pass": GREEN, "FAIL": RED, "FAILED": RED, "????": YELLOW, "UNKNOWN": YELLOW}
@@ -209,13 +211,22 @@ def _said(reading: Seen) -> list[str]:
     return lines + [_row("hooks", f"{hook.command} exited {hook.exit_code}") for hook in reading.hooks]
 
 
+def _effect_row(mismatch: Mismatch) -> str:
+    prefix = _row("effect", f"{mismatch.what} {mismatch.expected}: ")
+    if mismatch.what != "output":
+        return prefix + sanitize(mismatch.observed)
+
+    # Escaping can expand the text. One extra character is enough to tell if
+    # the preview needs an ellipsis without formatting the entire output.
+    text = sanitize(mismatch.observed[: OUTPUT_LIMIT + 1])
+    if len(text) > OUTPUT_LIMIT:
+        text = text[: OUTPUT_LIMIT - 3] + "..."
+    return prefix + text
+
+
 def _failed(verdict: Failed) -> list[str]:
     lines = [*_detail_head(verdict.case), _row("observed", _with_by(verdict.reading.decision, verdict.reading.by))]
-    lines += [
-        _row("effect", f"{mismatch.what} {mismatch.expected}: {mismatch.observed}")
-        for mismatch in verdict.mismatches
-        if mismatch.what not in ("decision", "by")
-    ]
+    lines += [_effect_row(mismatch) for mismatch in verdict.mismatches if mismatch.what not in ("decision", "by")]
     return lines + _said(verdict.reading)
 
 
