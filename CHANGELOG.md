@@ -4,6 +4,8 @@
 
 - Name each empty case file when the selected files contain no cases.
 
+## 0.2.0 - 2026-12-27
+
 - Removed the simulated `grok`, `codex`, and `antigravity` (`agy`) adapters and `constare.policy`; only `claude-code` ships now.
 - Added `-q` / `--quiet` to omit passing rows and all-passing file sections from human output.
 - Added `constare/report.schema.json` for JSON report schema 1.

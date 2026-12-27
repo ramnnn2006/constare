@@ -2,6 +2,8 @@
 
 Open a PR. Discuss permission design, namespace isolation, or decision semantics in an issue before writing code.
 
+For quick questions or help getting set up, join the [constare Discord](https://discord.gg/K8aGUBDF6Z).
+
 ## Setup
 
 Python 3.11+ on Linux (macOS/Windows can run most unit tests, except `fcntl` and containment tests).

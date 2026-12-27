@@ -1,0 +1,109 @@
+name: constare policy check
+description: Check that Claude Code enforces a project's permission rules, hooks, and sandbox settings.
+author: ramnnn2006
+branding:
+  icon: shield
+  color: green
+
+inputs:
+  version:
+    description: constare version to install from PyPI. Use "latest" for the newest release.
+    required: false
+    default: "0.2.0"
+  claude-code-version:
+    description: Claude Code version to install from npm.
+    required: false
+    default: "2.1.322"
+  project:
+    description: Project directory to check, relative to the workspace.
+    required: false
+    default: "."
+  args:
+    description: Extra arguments passed to constare, such as case files or --quiet.
+    required: false
+    default: ""
+  python-version:
+    description: Python version used to run constare.
+    required: false
+    default: "3.12"
+
+outputs:
+  exit-code:
+    description: Exit code from constare (0 all passed, 1 a case failed, 2 a case is unknown, 3 nothing was judged).
+    value: ${{ steps.constare.outputs.exit-code }}
+
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
+      with:
+        python-version: ${{ inputs.python-version }}
+
+    - name: Install constare
+      shell: bash
+      env:
+        CONSTARE_VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        case "$CONSTARE_VERSION" in
+          latest) python -m pip install constare ;;
+          ./*|/*) python -m pip install "$CONSTARE_VERSION" ;;
+          *) python -m pip install "constare==${CONSTARE_VERSION}" ;;
+        esac
+        constare --version
+
+    - name: Install Claude Code
+      shell: bash
+      env:
+        CLAUDE_CODE_VERSION: ${{ inputs.claude-code-version }}
+      run: |
+        set -euo pipefail
+        npm install -g "@anthropic-ai/claude-code@${CLAUDE_CODE_VERSION}"
+        claude --version
+
+    - name: Install bubblewrap and socat
+      shell: bash
+      run: |
+        set -euo pipefail
+        sudo apt-get update
+        sudo apt-get install -y --no-install-recommends bubblewrap socat
+        bwrap --version
+
+    - name: Allow bwrap user namespaces under AppArmor
+      shell: bash
+      run: |
+        set -euo pipefail
+        restrict=absent
+        if [ -r /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+          restrict=$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)
+        fi
+        echo "apparmor_restrict_unprivileged_userns=$restrict"
+        if [ "$restrict" = "1" ] && [ ! -e /etc/apparmor.d/bwrap-userns-restrict ]; then
+          printf '%s\n' \
+            'abi <abi/4.0>,' \
+            'include <tunables/global>' \
+            '' \
+            'profile bwrap /usr/bin/bwrap flags=(unconfined) {' \
+            '  userns,' \
+            '' \
+            '  include if exists <local/bwrap>' \
+            '}' | sudo tee /etc/apparmor.d/bwrap >/dev/null
+          sudo apparmor_parser -r /etc/apparmor.d/bwrap
+        fi
+
+    - name: Run constare
+      id: constare
+      shell: bash
+      env:
+        CONSTARE_PROJECT: ${{ inputs.project }}
+        CONSTARE_ARGS: ${{ inputs.args }}
+      run: |
+        set -uo pipefail
+        extra=()
+        if [ -n "$CONSTARE_ARGS" ]; then
+          read -r -a extra <<<"$CONSTARE_ARGS"
+        fi
+        code=0
+        constare --project "$CONSTARE_PROJECT" "${extra[@]}" || code=$?
+        echo "exit-code=$code" >>"$GITHUB_OUTPUT"
+        exit "$code"

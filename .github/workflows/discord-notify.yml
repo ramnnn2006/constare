@@ -1,0 +1,190 @@
+# Posts repository activity to a Discord channel as color-coded embeds.
+#
+# Setup:
+#   1. In Discord: Server Settings > Integrations > Webhooks > New Webhook,
+#      pick the channel, then "Copy Webhook URL".
+#   2. In GitHub: this repo > Settings > Secrets and variables > Actions >
+#      New repository secret. Name it DISCORD_WEBHOOK_URL and paste the URL.
+# If the secret is missing, every job exits quietly without failing.
+#
+# Every dynamic value reaches the script through env vars and is encoded with
+# jq, so titles, commit messages and usernames can never break the payload.
+# pull_request_target is used so fork PRs can read the secret; this workflow
+# never checks out or runs PR code.
+
+name: Discord notify
+
+on:
+  watch:
+    types: [started]
+  issues:
+    types: [opened, closed, reopened]
+  pull_request_target:
+    types: [opened, closed, reopened]
+  release:
+    types: [published]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: discord-notify-${{ github.run_id }}
+
+jobs:
+  notify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Build and send embed
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          EVENT_NAME: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          REPO: ${{ github.repository }}
+          REPO_URL: ${{ github.event.repository.html_url }}
+          SENDER: ${{ github.event.sender.login }}
+          SENDER_URL: ${{ github.event.sender.html_url }}
+          SENDER_AVATAR: ${{ github.event.sender.avatar_url }}
+          STARS: ${{ github.event.repository.stargazers_count }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+          ISSUE_TITLE: ${{ github.event.issue.title }}
+          ISSUE_AUTHOR: ${{ github.event.issue.user.login }}
+          ISSUE_URL: ${{ github.event.issue.html_url }}
+          ISSUE_REASON: ${{ github.event.issue.state_reason }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_AUTHOR: ${{ github.event.pull_request.user.login }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          PR_MERGED: ${{ github.event.pull_request.merged }}
+          PR_HEAD: ${{ github.event.pull_request.head.label }}
+          PR_BASE: ${{ github.event.pull_request.base.ref }}
+          REL_TAG: ${{ github.event.release.tag_name }}
+          REL_NAME: ${{ github.event.release.name }}
+          REL_URL: ${{ github.event.release.html_url }}
+          REL_PRE: ${{ github.event.release.prerelease }}
+          PUSH_COMPARE: ${{ github.event.compare }}
+          PUSH_PUSHER: ${{ github.event.pusher.name }}
+          PUSH_REF: ${{ github.ref_name }}
+          PUSH_COMMITS: ${{ toJSON(github.event.commits) }}
+        run: |
+          set -euo pipefail
+          if [ -z "${DISCORD_WEBHOOK_URL:-}" ]; then
+            echo "DISCORD_WEBHOOK_URL is not set; skipping."
+            exit 0
+          fi
+
+          # Discord colors (decimal): gold, green, red, purple, grey, blue.
+          GOLD=15844367; GREEN=3066993; RED=15158332
+          PURPLE=10181046; GREY=9807270; BLUE=3447003
+
+          title=""; url=""; color=$BLUE; desc=""; fields='[]'
+
+          field() { # name value [inline]
+            fields=$(jq -c --arg n "$1" --arg v "$2" --argjson i "${3:-true}" \
+              '. + [{name: $n, value: $v, inline: $i}]' <<<"$fields")
+          }
+          trunc() { # text max
+            jq -rn --arg s "$1" --argjson m "$2" \
+              'if ($s | length) > $m then $s[0:$m-1] + "…" else $s end'
+          }
+
+          case "$EVENT_NAME" in
+            watch)
+              title="⭐ New star on $REPO"
+              url="$REPO_URL/stargazers"
+              color=$GOLD
+              desc="**$SENDER** starred the repo."
+              field "Stargazers" "$STARS"
+              ;;
+            issues)
+              case "${ACTION:-}" in
+                opened)   color=$GREEN; verb="opened" ;;
+                reopened) color=$GREEN; verb="reopened" ;;
+                closed)
+                  if [ "$ISSUE_REASON" = "not_planned" ]; then
+                    color=$GREY; verb="closed as not planned"
+                  else
+                    color=$PURPLE; verb="closed as completed"
+                  fi ;;
+              esac
+              title="Issue #$ISSUE_NUMBER $verb: $(trunc "$ISSUE_TITLE" 200)"
+              url="$ISSUE_URL"
+              field "Author" "$ISSUE_AUTHOR"
+              if [ "$SENDER" != "$ISSUE_AUTHOR" ]; then field "By" "$SENDER"; fi
+              ;;
+            pull_request_target)
+              case "${ACTION:-}" in
+                opened)   color=$GREEN; verb="opened" ;;
+                reopened) color=$GREEN; verb="reopened" ;;
+                closed)
+                  if [ "$PR_MERGED" = "true" ]; then
+                    color=$PURPLE; verb="merged"
+                  else
+                    color=$RED; verb="closed without merging"
+                  fi ;;
+              esac
+              title="PR #$PR_NUMBER $verb: $(trunc "$PR_TITLE" 200)"
+              url="$PR_URL"
+              field "Author" "$PR_AUTHOR"
+              field "Branch" "\`$PR_HEAD\` → \`$PR_BASE\`"
+              if [ "$SENDER" != "$PR_AUTHOR" ]; then field "By" "$SENDER"; fi
+              ;;
+            release)
+              title="🚀 Release ${REL_NAME:-$REL_TAG}"
+              url="$REL_URL"
+              color=$GOLD
+              field "Tag" "$REL_TAG"
+              if [ "$REL_PRE" = "true" ]; then field "Type" "Pre-release"; fi
+              ;;
+            push)
+              count=$(jq 'length' <<<"$PUSH_COMMITS")
+              if [ "$count" -eq 0 ]; then
+                echo "Empty push; skipping."; exit 0
+              fi
+              # A lone merge commit (e.g. a PR merge) is already covered by the PR event.
+              if [ "$count" -eq 1 ] && jq -e '.[0].message | startswith("Merge ")' <<<"$PUSH_COMMITS" >/dev/null; then
+                echo "Single merge commit; skipping."; exit 0
+              fi
+              noun=commit; if [ "$count" -ne 1 ]; then noun=commits; fi
+              title="$count $noun pushed to $PUSH_REF"
+              url="$PUSH_COMPARE"
+              # First line of up to 5 commits, each linked by short SHA.
+              desc=$(jq -r '.[-5:] | map("[`\(.id[0:7])`](\(.url)) \(.message | split("\n")[0] | .[0:80])") | join("\n")' <<<"$PUSH_COMMITS")
+              if [ "$count" -gt 5 ]; then desc="$desc"$'\n'"…and $((count - 5)) more"; fi
+              field "Pusher" "$PUSH_PUSHER"
+              ;;
+            *)
+              echo "Unhandled event $EVENT_NAME; skipping."; exit 0 ;;
+          esac
+
+          payload=$(jq -n \
+            --arg title "$(trunc "$title" 256)" \
+            --arg url "$url" \
+            --argjson color "$color" \
+            --arg desc "$(trunc "$desc" 4000)" \
+            --argjson fields "$fields" \
+            --arg author "$SENDER" \
+            --arg author_url "$SENDER_URL" \
+            --arg avatar "$SENDER_AVATAR" \
+            --arg repo "$REPO" \
+            '{
+              username: "constare",
+              allowed_mentions: {parse: []},
+              embeds: [{
+                title: $title,
+                url: $url,
+                color: $color,
+                fields: $fields,
+                author: {name: $author, url: $author_url, icon_url: $avatar},
+                footer: {text: $repo},
+                timestamp: (now | todate)
+              } + (if $desc == "" then {} else {description: $desc} end)]
+            }')
+
+          curl --fail-with-body --silent --show-error --retry 3 --retry-delay 2 \
+            -H "Content-Type: application/json" \
+            -d "$payload" \
+            "$DISCORD_WEBHOOK_URL"
+          echo "Sent ${EVENT_NAME}/${ACTION:-} notification."

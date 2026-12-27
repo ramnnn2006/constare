@@ -16,6 +16,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
+      # On a new PR, give the issue-comment nudge (contributors.yml) time to post first.
+      - if: github.event.action == 'opened'
+        run: sleep 30
       # No checkout on purpose: pull_request_target must never run code from the PR.
       # The description is read from the API, so it is only ever handled as data.
       - uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
@@ -153,7 +156,7 @@ jobs:
               owner, repo, issue_number: prNumber, per_page: 100,
             });
             const previous = comments.find((c) => c.user && c.user.type === "Bot" && (c.body || "").includes(MARKER));
-            const star = "⭐ If you like the project, a star on the repo would mean a lot.";
+            const star = "⭐If you like the project, a *star* on the repo would mean a lot.";
 
             if (problems.length === 0) {
               core.info("PR description follows the template.");

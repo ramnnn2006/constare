@@ -82,4 +82,4 @@ def test_the_readme_shows_what_a_misspelt_key_prints(
     code = main(["--project", str(project)])
 
     assert code == 3
-    assert "$ constare\n" + capsys.readouterr().out == block_starting("$ constare\nconstare 0.1.0\nNothing was judged.")
+    assert "$ constare\n" + capsys.readouterr().out == block_starting("$ constare\nconstare 0.2.0\nNothing was judged.")
