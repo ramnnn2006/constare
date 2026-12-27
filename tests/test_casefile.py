@@ -439,6 +439,12 @@ def test_a_project_without_case_files_loads_nothing(tmp_path: Path) -> None:
     assert load([], tmp_path) == ()
 
 
+def test_empty_files_do_not_block_other_cases(tmp_path: Path) -> None:
+    write(tmp_path, "constare/empty.toml", "# planned\n")
+    write(tmp_path, "constare/ready.toml", ONE.format(name="ready"))
+    assert loaded([], tmp_path) == ["constare/ready.toml::ready"]
+
+
 def test_targets_select_files_directories_and_single_cases(tmp_path: Path) -> None:
     write(tmp_path, "constare/a.toml", ONE.format(name="a0") + ONE.format(name="a1"))
     write(tmp_path, "constare/deep/c.toml", ONE.format(name="c"))

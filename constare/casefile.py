@@ -233,6 +233,8 @@ def load(targets: Sequence[Target], project: Path) -> tuple[Case, ...] | list[Ca
             if not any(case.name == name or case.list_name == name for case in parsed):
                 errors.append(CaseFileError(file, "target", f'no case named "{_one_line(name)}"'))
         cases.extend(case for case in parsed if case.name in wanted or case.list_name in wanted)
+    if paths and not cases and not errors:
+        return [CaseFileError(_relative(path, root), "file", "no cases found") for path in paths]
     return errors or tuple(cases)
 
 

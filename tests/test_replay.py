@@ -179,6 +179,18 @@ def test_an_invalid_case_file_stops_the_run_and_names_the_file_and_key(machine: 
     assert agent.replayed == []
 
 
+def test_empty_case_files_are_named_when_nothing_can_run(machine: Host, agent: Scripted) -> None:
+    files = ["constare/empty.toml", "constare/later.toml"]
+    write(machine.project, files[0], "")
+    write(machine.project, files[1], "# planned\n")
+    targets = [parse_target(name, machine.project) for name in files]
+
+    problems = not_run(check(targets, machine, agent="scripted"))
+
+    assert problems == [(f"{name}: file", "no cases found") for name in files]
+    assert agent.replayed == []
+
+
 def test_a_project_without_cases_is_not_a_pass(machine: Host, agent: Scripted) -> None:
     problems = not_run(check([], machine, agent="scripted"))
 
