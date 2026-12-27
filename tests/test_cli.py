@@ -259,7 +259,7 @@ def test_an_interrupt_exits_3_and_prints_no_report(
     assert main(["--agent", "scripted"]) == 3
     captured = capsys.readouterr()
     assert captured.out == ""
-    assert "nothing was judged" in captured.err
+    assert captured.err.strip() == "constare: interrupted; nothing was judged"
 
 
 def test_an_unexpected_error_exits_3_and_is_not_a_verdict(

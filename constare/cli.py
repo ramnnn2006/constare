@@ -148,7 +148,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 file=sys.stderr,
             )
         return stopped.code if isinstance(stopped.code, int) and not isinstance(stopped.code, bool) else 3
-    except (Exception, KeyboardInterrupt):
+    except KeyboardInterrupt:
+        print("constare: interrupted; nothing was judged", file=sys.stderr)
+        return 3
+    except Exception:
         import traceback
 
         traceback.print_exc()
