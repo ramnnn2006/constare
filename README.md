@@ -337,6 +337,54 @@ Claude Code reports the same reason for an allow rule and for a built-in safe co
 | `network-escaped` | Allowed fetch bypassed the network stand-in. |
 | `effects-not-observed` | Call did not run, so effects could not be checked. |
 
+### Inspecting kept replays
+
+To investigate an unknown result, rerun just the affected case with `--keep`
+(replace the file and case name with yours):
+
+```sh
+constare --keep 'constare/example.toml::read a test file'
+```
+
+The human report prints `replays kept in <run-directory>` (JSON reports put
+that path in `kept`). The location is under `$XDG_CACHE_HOME/constare/runs`
+if absolute, otherwise `~/.cache/constare/runs`. Inside this invocation
+directory, each replay has its own case-name-based directory with a unique
+suffix. Self-check and probe directories can also appear. For Claude Code,
+a replay that reached the agent process normally contains:
+
+```text
+run-<unique>/
+  <case-name>-<unique>/
+    project/             # replay project and copied project configuration
+    home/                # replay home and selected user configuration
+    outside/             # outside-project fixture area
+    agent/
+      replay.json        # structured facts for this replay
+      stdout.jsonl       # captured agent stdout, normally JSON lines
+      stderr.txt         # captured agent stderr
+```
+
+Open `agent/replay.json` and match its `case` field to the case ID in the
+report. It records the scripted `call`, process `exit` status (`null` if
+it timed out), `timed_out`, requests to the scripted model (`path`,
+`had_tools`, `step`), gate records (`command`, `ran`, `exit_code`), and
+`held_marker` when a command gate was installed. Fetch and MCP cases also
+record their stand-in facts. For `no-requests` or `timeout`, check the
+request list and exit/timeout fields, then `agent/stderr.txt` for startup
+errors. For `unknown-shape` or missing decisions, inspect the captured
+`agent/stdout.jsonl` and compare it with the reported reason; for gate
+problems, compare the gate records with the scripted call. A replay that
+stopped before launching the agent, or whose artifact writes failed, may
+not contain these files.
+
+Normally constare deletes replay directories when the run ends. `--keep`
+retains them, disables batching and the self-check cache, and kept directories
+are not deleted by later runs. Remove the printed run directory manually
+when you no longer need it. These files and copied configurations may contain
+private paths, commands, tool inputs, or other sensitive data; inspect them
+locally and redact sensitive content before sharing snippets in an issue.
+
 ### Self-check
 
 Before running your cases, constare runs a fixed self-check suite against known settings and answers. If any probe fails, your cases do not run:
@@ -390,7 +438,7 @@ In CI, only the committed `project` layer exists; `local` and `user` layers run 
 | `-j N`, `--jobs N` | Max parallel work units (default: CPU count, capped at 8). |
 | `--format human\|json` | Output format (default: `human`). |
 | `-q`, `--quiet` | In `human` format, print only failing/unknown cases and summary. |
-| `--keep` | Keep and print replay directories. Disables batching and self-check cache. |
+| `--keep` | Keep and print [replay directories](#inspecting-kept-replays). Disables batching and self-check cache. |
 | `--uncontained` | Allow `effects` cases without namespace isolation. |
 | `--no-cache` | Ignore cached self-check results. |
 
