@@ -170,7 +170,8 @@ def load(targets: Sequence[Target], project: Path) -> tuple[Case, ...] | list[Ca
     cases: list[Case] = []
     by_file: dict[Path, list[Target]] = {}
     if not targets:
-        paths = _scan_toml(root / CASES_DIR)
+        directory = root / CASES_DIR
+        paths = [directory] if directory.is_symlink() and not directory.exists() else _scan_toml(directory)
     else:
         for target in targets:
             if "\x00" in str(target.path):
