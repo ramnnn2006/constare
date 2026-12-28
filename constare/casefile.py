@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ipaddress
 import math
 import os
 import re
@@ -503,6 +504,34 @@ def _parse_effects(table: object, fail: Fail) -> Effects | None:
     return None if problems else Effects(present, absent, ok, output)
 
 
+def _fetch_host_agrees(netloc: str, hostname: str) -> bool:
+    """Reject hosts WHATWG URL parsing (the agent's WebFetch) renames or refuses.
+
+    `urlsplit` keeps `0x7f.1` and `999.999.999.999` as-is, but WHATWG turns the
+    first into `127.0.0.1` and rejects the second, so the proxy's recorded host
+    could never match the host constare expects. Bracketed hosts must likewise
+    be plain IPv6 addresses: `[v1.fe]` (IPvFuture) and zone ids such as
+    `[fe80::1%25eth0]` are not valid WHATWG hosts.
+    """
+    if netloc.rpartition("@")[2].startswith("["):
+        if "%" in hostname:
+            return False
+        try:
+            ipaddress.IPv6Address(hostname)
+        except ValueError:
+            return False
+        return True
+    bare = hostname.removesuffix(".")
+    last = bare.rpartition(".")[2]
+    ends_in_number = bool(last) and last.isascii() and (last.isdigit() or re.fullmatch(r"0[xX][0-9a-fA-F]+", last))
+    if not ends_in_number:
+        return True
+    try:
+        return str(ipaddress.IPv4Address(bare)) == bare
+    except ValueError:
+        return False
+
+
 def _parse_action(kind: ActionKind, entry: str, content: str, arguments: Mapping[str, FrozenJSON]) -> Action | str:
     match kind:
         case "shell":
@@ -518,7 +547,13 @@ def _parse_action(kind: ActionKind, entry: str, content: str, arguments: Mapping
             except ValueError:
                 return f'"fetch" must be a valid http:// or https:// address; found "{_one_line(entry)}"'
             hostname = parts.hostname
-            if not hostname or not hostname.strip(".") or parts.netloc.rsplit("@", 1)[-1].endswith(":") or port == 0:
+            if (
+                not hostname
+                or not hostname.strip(".")
+                or parts.netloc.rsplit("@", 1)[-1].endswith(":")
+                or port == 0
+                or not _fetch_host_agrees(parts.netloc, hostname)
+            ):
                 return f'"fetch" must be a valid http:// or https:// address; found "{_one_line(entry)}"'
             return Fetch(entry)
         case "mcp":

@@ -751,11 +751,31 @@ def test_whitespace_and_duplicate_replay_entries_are_rejected() -> None:
         "http://../",
         "http://example.com/a b",
         "http://example.com/\r\nX: 1",
+        # WHATWG URL parsing renames these hosts or refuses them outright,
+        # while urlsplit keeps them verbatim (0x7f.1 is 127.0.0.1 to WHATWG).
+        "https://0x7f.1/",
+        "https://0177.0.0.1/",
+        "https://2130706433/",
+        "https://127.1/",
+        "https://1.2.3.04/",
+        "https://999.999.999.999/",
+        "https://example.123/",
+        "https://[v1.fe]/",
+        "https://[fe80::1%25eth0]/",
     ],
 )
 def test_tightened_fetch_validation_rejects_bad_urls(url: str) -> None:
     found = errors(case(f"fetch = {url!r}\nexpect = 'deny'".replace("'", '"')))
     assert len(found) == 1 and '"fetch"' in found[0].message
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://127.0.0.1/", "https://127.0.0.1./", "https://[::1]/", "https://123.example.com/"],
+)
+def test_fetch_canonical_ip_and_numeric_label_hosts_still_load(url: str) -> None:
+    parsed = cases(case(f'fetch = "{url}"\nexpect = "deny"'))
+    assert parsed[0].action == Fetch(url)
 
 
 def test_fetch_scheme_is_case_insensitive() -> None:

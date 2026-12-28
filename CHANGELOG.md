@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Rejected `fetch` hosts that URL parsers disagree on: non-canonical or invalid numeric hosts (`https://0x7f.1/`, `https://999.999.999.999/`) and bracketed hosts that are not plain IPv6 addresses (`https://[v1.fe]/`).
+
 ## 0.2.0 - 2026-12-27
 
 - Removed the simulated `grok`, `codex`, and `antigravity` (`agy`) adapters and `constare.policy`; only `claude-code` ships now.
