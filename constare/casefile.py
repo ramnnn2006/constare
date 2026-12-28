@@ -421,8 +421,8 @@ def _parse_case(table: object, fail: Fail) -> list[tuple[str, Action, Expectatio
             fail(f'"{kind}" must be a string or a list of strings')
         elif not entry or (kind == "shell" and not entry.strip()):
             fail(f'"{kind}" has an empty value')
-        elif list_name is not None and _has_control(entry):
-            fail(f'"{kind}" entry cannot contain a control character')
+        elif _has_control(entry) and (list_name is not None or kind == "shell"):
+            fail(f'"{kind}" {"entry " if list_name is not None else ""}cannot contain a control character')
         else:
             action = _parse_action(kind, entry, content, arguments)
             if isinstance(action, str):

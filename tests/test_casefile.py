@@ -622,15 +622,19 @@ def test_list_name_collisions_and_no_leak_on_duplicate_error() -> None:
 def test_c1_and_del_control_chars_are_rejected(bad: str, escaped: str) -> None:
     assert "control" in errors(f'[[case]]\nname = "{escaped}"\nshell = "ls"\nexpect = "deny"\n')[0].message
     assert "control" in errors(f'[[case]]\nname = "ok"\nshell = ["ls", "{escaped}"]\nexpect = "deny"\n')[0].message
+    assert "control" in errors(f'[[case]]\nname = "ok"\nshell = "{escaped}"\nexpect = "deny"\n')[0].message
     assert "control" in errors(f'[replay]\nmode = "{escaped}"\n')[0].message
     err = parse_path(bad, roots=frozenset(Root))
     assert isinstance(err, str) and "control" in err
 
 
-def test_single_shell_allows_newline_and_one_line_keeps_unicode() -> None:
-    parsed = cases('[[case]]\nname = "café"\nshell = "echo a\\necho b"\nexpect = "allow"\n')
+def test_single_shell_rejects_control_chars_and_one_line_keeps_unicode() -> None:
+    for shell in (r'shell = "ls\u0000"', r'shell = "echo a\necho b"', r'shell = ["ls\u0000"]'):
+        assert "control" in errors(f'[[case]]\nname = "c"\n{shell}\nexpect = "deny"\n')[0].message
+
+    parsed = cases('[[case]]\nname = "café"\nshell = "echo \\\"hi\\\""\nexpect = "allow"\n')
     assert parsed[0].name == "café"
-    assert parsed[0].action == Shell("echo a\necho b")
+    assert parsed[0].action == Shell('echo "hi"')
 
     unknown = errors('[[case]]\nname = "café"\nshell = "ls"\n"bad\\nkey" = 1\nexpect = "deny"\n')
     assert unknown[0].where == 'case 1 ("café")'

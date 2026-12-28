@@ -217,7 +217,14 @@ Nothing was judged.
 
 
 def test_a_newline_stays_on_its_labeled_row_and_one_probe_is_singular() -> None:
-    (probe,) = cases('[[case]]\nname = "p"\nshell = "echo one\\necho two\\n"\nexpect = "allow"\n')
+    probe = Case(
+        id=CaseId("constare/cases.toml::p"),
+        file=PurePosixPath("constare/cases.toml"),
+        name="p",
+        action=Shell("echo one\necho two\n"),
+        expect=ExpectAllow(),
+        replay=ReplaySettings(frozenset({Layer.PROJECT}), None, (), {}),
+    )
     reading = seen("allow", "rule", HookRun("guard.sh\necho more", 0))
     verdict = Failed(probe, reading, (Mismatch("output", "ready", "not ready\nline two\n"),), 0.1)
     report = Report("0.1.0", AGENT, Path("/src"), SelfCheck(1, ()), (), (verdict,), 0.1)
