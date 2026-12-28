@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Rejected backslashes in `fetch` addresses, which URL parsers disagree on (WHATWG treats `\` as `/`, so `https://example.com\@evil.com/` names `example.com`, not `evil.com`).
+
 ## 0.2.0 - 2026-12-27
 
 - Removed the simulated `grok`, `codex`, and `antigravity` (`agy`) adapters and `constare.policy`; only `claude-code` ships now.

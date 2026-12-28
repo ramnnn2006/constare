@@ -59,7 +59,7 @@ EFFECTS_KEYS = ("present", "absent", "ok", "output")
 EFFECTS_ON: tuple[ActionKind, ...] = ("shell", "write", "edit")
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
-_FETCH_BAD_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
+_FETCH_BAD_RE = re.compile(r"[\s\\\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
 _LAYERS = {m.value: m for m in Layer}
 _DECISIONS = {m.value: m for m in Decision}
 _MECHANISMS = {m.value: m for m in Mechanism}

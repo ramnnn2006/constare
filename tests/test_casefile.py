@@ -751,6 +751,8 @@ def test_whitespace_and_duplicate_replay_entries_are_rejected() -> None:
         "http://../",
         "http://example.com/a b",
         "http://example.com/\r\nX: 1",
+        "https://example.com\\@evil.com/",
+        "https://example.com/a\\b",
     ],
 )
 def test_tightened_fetch_validation_rejects_bad_urls(url: str) -> None:
