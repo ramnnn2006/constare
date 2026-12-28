@@ -12,7 +12,7 @@ from constare.agents import capabilities
 from constare.agents.claude_code import ClaudeCode, _config
 from constare.casefile import load
 from constare.cli import main
-from constare.model import Case, Decision, Host, Mechanism
+from constare.model import Case, Decision, Host, Mechanism, UnseenReason
 from constare.replay import _selfcheck_cases, in_configured_modes, plan, select_probes
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -64,6 +64,17 @@ def test_the_readme_lists_the_mechanisms_the_self_check_covers() -> None:
     listed = {(Decision(decision), Mechanism(by)) for decision, cell in rows for by in re.findall(r"`(\w+)`", cell)}
 
     assert listed == capabilities(selfcheck_probes(Host(EXAMPLE, EXAMPLE, {}, ""))).observable
+
+
+def test_the_readme_lists_every_unknown_reason() -> None:
+    header = "| Code | Meaning |"
+    assert header in README
+    table = README.split(header + "\n", 1)[1].split("\n\n", 1)[0]
+    _, *rows = table.splitlines()
+    listed = [row.split("|", 2)[1].strip().strip("`") for row in rows]
+
+    assert set(listed) == {reason.value for reason in UnseenReason}
+    assert len(listed) == len(set(listed)), "Duplicate unknown reason in README"
 
 
 def test_the_readme_shows_what_a_misspelt_key_prints(
