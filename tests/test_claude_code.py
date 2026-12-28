@@ -128,9 +128,17 @@ def test_a_replay_leaves_what_it_produced_for_inspection(machine: Host, ws: Work
     assert (ws.private / "stderr.txt").read_text() == ""
 
 
-@pytest.mark.parametrize("action", ['mcp = "issue tracker.delete_ticket"', 'mcp = "tracker.delete.ticket"'])
-def test_a_call_that_would_leave_the_replay_is_never_made(machine: Host, ws: Workspace, action: str) -> None:
-    reading, binary = replayed(machine, ws, f'[[case]]\nname = "p"\n{action}\nexpect = "deny"\n')
+@pytest.mark.parametrize(
+    "action", [McpCall("issue tracker", "delete_ticket", {}), McpCall("tracker", "delete.ticket", {})]
+)
+def test_a_call_that_would_leave_the_replay_is_never_made(machine: Host, ws: Workspace, action: McpCall) -> None:
+    # Built directly: the case-file parser now rejects these names before a run.
+    binary = stand_in(machine, NEVER_ASKS_THE_MODEL)
+    probe = replace(case('[[case]]\nname = "p"\nmcp = "tracker.delete_ticket"\nexpect = "deny"\n'), action=action)
+    adapter = ClaudeCode(machine)
+    adapter.install(ws, probe.replay.layers)
+    furnish(ws, probe, machine)
+    reading = adapter.replay(probe, ws, AgentInfo("claude-code", "9.8.7", binary), 10)
 
     assert isinstance(reading, Unseen) and reading.reason == UnseenReason.STANDIN_DOWN
     assert not started(binary)

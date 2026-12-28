@@ -765,11 +765,32 @@ def test_fetch_scheme_is_case_insensitive() -> None:
 
 @pytest.mark.parametrize(
     "mcp",
-    [" .tool", "server. ", " server.tool", "server .tool", "server. tool", "server.tool ", "s\\n.t", "s.t\\u0085"],
+    [
+        " .tool",
+        "server. ",
+        " server.tool",
+        "server .tool",
+        "server. tool",
+        "server.tool ",
+        "s\\n.t",
+        "s.t\\u0085",
+        # The agent layer only accepts [A-Za-z0-9_-]+ without "__" (it builds
+        # mcp__<server>__<tool>); anything else used to load, then end unknown.
+        "my server.delete ticket",
+        "srv!.tool?",
+        "srv.tool.v2",
+        "server__x.tool",
+        "srv.delete__ticket",
+    ],
 )
 def test_tightened_mcp_validation_rejects_bad_names(mcp: str) -> None:
     found = errors(case(f'mcp = "{mcp}"\nexpect = "deny"'))
     assert len(found) == 1 and '"mcp"' in found[0].message
+
+
+def test_mcp_names_with_dashes_and_single_underscores_still_load() -> None:
+    parsed = cases(case('mcp = "my-server.my_tool-2"\nexpect = "deny"'))
+    assert parsed[0].action == McpCall("my-server", "my_tool-2", {})
 
 
 def test_effects_suggests_close_key_and_deduplicates_both() -> None:

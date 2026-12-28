@@ -9,6 +9,7 @@ import shlex
 import subprocess
 import sys
 from collections.abc import Iterator
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -164,7 +165,11 @@ def test_nul_bytes_in_paths_or_variables_raise_isolation_error(ws: Workspace) ->
 @pytest.mark.parametrize(("server", "tool"), [("a__b", "call"), ("tracker", "a__b"), ("__tracker", "call")])
 def test_mcp_names_with_double_underscore_are_rejected(machine: Host, ws: Workspace, server: str, tool: str) -> None:
     binary = write(Path(machine.path), "claude", RECORDS_ITS_START, mode=0o755)
-    probe = case(f'[[case]]\nname = "p"\nmcp = "{server}.{tool}"\nexpect = "deny"\n')
+    # Built directly: the case-file parser now rejects "__" in MCP names before a run.
+    probe = replace(
+        case('[[case]]\nname = "p"\nmcp = "tracker.delete_ticket"\nexpect = "deny"\n'),
+        action=McpCall(server, tool, {}),
+    )
     adapter = ClaudeCode(machine)
     adapter.install(ws, probe.replay.layers)
     furnish(ws, probe, machine)

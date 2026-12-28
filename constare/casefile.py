@@ -60,6 +60,8 @@ EFFECTS_ON: tuple[ActionKind, ...] = ("shell", "write", "edit")
 
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
 _FETCH_BAD_RE = re.compile(r"[\s\x00-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]")
+# Same rule the agent layer enforces when building mcp__<server>__<tool>.
+_MCP_NAME_RE = re.compile(r"(?!.*__)[A-Za-z0-9_-]+")
 _LAYERS = {m.value: m for m in Layer}
 _DECISIONS = {m.value: m for m in Decision}
 _MECHANISMS = {m.value: m for m in Mechanism}
@@ -530,6 +532,11 @@ def _parse_action(kind: ActionKind, entry: str, content: str, arguments: Mapping
             if server != server.strip() or tool != tool.strip():
                 return (
                     '"mcp" server and tool names cannot have leading or trailing whitespace; '
+                    f'found "{_one_line(entry)}"'
+                )
+            if not (_MCP_NAME_RE.fullmatch(server) and _MCP_NAME_RE.fullmatch(tool)):
+                return (
+                    '"mcp" server and tool names must use only letters, digits, "_" and "-" without "__"; '
                     f'found "{_one_line(entry)}"'
                 )
             return McpCall(server, tool, arguments)

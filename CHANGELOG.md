@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Rejected `mcp` server/tool names outside letters, digits, `_` and `-` (or containing `__`) when parsing the case file, instead of loading them and ending the case as an unknown `standin-down`.
+
 ## 0.2.0 - 2026-12-27
 
 - Removed the simulated `grok`, `codex`, and `antigravity` (`agy`) adapters and `constare.policy`; only `claude-code` ships now.
