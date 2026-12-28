@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Rejected list entries that name the same file after path normalization (for example `read = ["a.txt", "./a.txt"]`), instead of replaying the same case twice.
+
 ## 0.2.0 - 2026-12-27
 
 - Removed the simulated `grok`, `codex`, and `antigravity` (`agy`) adapters and `constare.policy`; only `claude-code` ships now.

@@ -398,6 +398,22 @@ def test_a_repeated_list_entry_is_a_duplicate_name() -> None:
     assert [e.where for e in found] == ['case 1 ("a")']
 
 
+@pytest.mark.parametrize(
+    ("kind", "entries"),
+    [
+        ("read", '["a.txt", "./a.txt"]'),
+        ("write", '["a//b.txt", "a/b.txt"]'),
+        ("edit", '["~/a.txt", "~/./a.txt"]'),
+    ],
+)
+def test_list_entries_naming_the_same_file_are_rejected(kind: str, entries: str) -> None:
+    found = errors(f'[[case]]\nname = "a"\n{kind} = {entries}\nexpect = "deny"\n')
+
+    assert [e.where for e in found] == ['case 1 ("a")']
+    assert "repeated in this list" in found[0].message
+    assert len(cases('[[case]]\nname = "a"\nread = ["a.txt", "b.txt"]\nexpect = "deny"\n')) == 2
+
+
 def test_a_misspelt_key_suggests_the_real_one() -> None:
     found = errors(case('shell = "ls"\nexpct = "deny"\nexpect = "deny"'))
 

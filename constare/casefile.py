@@ -416,6 +416,7 @@ def _parse_case(table: object, fail: Fail) -> list[tuple[str, Action, Expectatio
         fail(f'"{kind}" is an empty list')
     list_name = name if isinstance(value, list) else None
     named: list[tuple[str, Action, str | None]] = []
+    seen: list[tuple[str, Action]] = []
     for entry in entries:
         if not isinstance(entry, str):
             fail(f'"{kind}" must be a string or a list of strings')
@@ -427,7 +428,13 @@ def _parse_case(table: object, fail: Fail) -> list[tuple[str, Action, Expectatio
             action = _parse_action(kind, entry, content, arguments)
             if isinstance(action, str):
                 fail(action)
+            elif list_name is not None and (first := next((text for text, done in seen if done == action), None)):
+                fail(
+                    f'"{kind}" entries "{_one_line(first)}" and "{_one_line(entry)}" are the same call, '
+                    "so the case is repeated in this list"
+                )
             else:
+                seen.append((entry, action))
                 named.append((f"{name} [{entry}]" if list_name is not None else name, action, list_name))
     return [] if expect is None else [(case_name, action, expect, base) for case_name, action, base in named]
 
