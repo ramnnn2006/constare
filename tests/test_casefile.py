@@ -657,6 +657,13 @@ def test_parse_target_handles_nul_overlapping_separator_and_invalid_forms(tmp_pa
     assert isinstance(missing_unicode, list) and 'no case named "café"' in missing_unicode[0].message
 
 
+def test_load_follows_a_valid_symlink_at_the_default_case_directory(tmp_path: Path) -> None:
+    write(tmp_path, "cases/a.toml", ONE.format(name="n"))
+    (tmp_path / "constare").symlink_to(tmp_path / "cases", target_is_directory=True)
+
+    assert loaded([], tmp_path) == ["cases/a.toml::n"]
+
+
 def test_discover_and_load_handle_toml_dirs_broken_symlinks_and_symlinks(tmp_path: Path) -> None:
     import os
 

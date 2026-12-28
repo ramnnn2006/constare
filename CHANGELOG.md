@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Report a broken default `constare/` symlink as a broken symlink instead of saying no cases were found.
+
 ## 0.2.0 - 2026-12-27
 
 - Removed the simulated `grok`, `codex`, and `antigravity` (`agy`) adapters and `constare.policy`; only `claude-code` ships now.

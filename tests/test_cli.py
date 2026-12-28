@@ -108,6 +108,24 @@ def test_an_invalid_case_file_exits_3_and_names_the_file_and_the_key(
     assert agent.replayed == []
 
 
+@pytest.mark.parametrize("broken_symlink", [True, False])
+def test_default_case_directory_reports_broken_symlink_or_missing_directory(
+    project: Path, capsys: pytest.CaptureFixture[str], broken_symlink: bool
+) -> None:
+    if broken_symlink:
+        (project / "constare").symlink_to(project / "missing", target_is_directory=True)
+
+    assert main([]) == 3
+
+    out = capsys.readouterr().out
+    if broken_symlink:
+        assert "constare: target: broken symlink" in out
+        assert "no cases found" not in out
+    else:
+        assert "no cases found in constare/" in out
+        assert "broken symlink" not in out
+
+
 @pytest.mark.parametrize(
     ("name", "hint"),
     [
