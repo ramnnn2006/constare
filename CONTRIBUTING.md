@@ -6,7 +6,7 @@ For quick questions or help getting set up, join the [constare Discord](https://
 
 ## Setup
 
-Python 3.11+ on Linux (macOS/Windows can run most unit tests, except `fcntl` and containment tests).
+Use Python 3.11 or newer. Most unit tests also run on macOS and Windows. Importing constare does not require `fcntl`; workspace locking loads it on demand. The `bwrap` containment tests require Linux, and the native `sandbox-exec` tests require macOS.
 
 ```
 python -m venv .venv
