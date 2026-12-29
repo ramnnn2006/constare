@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Recognize removed built-in tools as rule denials when Claude Code 2.1.340 reports `call_ended: target_unavailable`.
+
 ## 0.2.0 - 2026-12-27
 
 - Removed the simulated `grok`, `codex`, and `antigravity` (`agy`) adapters and `constare.policy`; only `claude-code` ships now.
