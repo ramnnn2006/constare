@@ -398,7 +398,7 @@ Human output uses ANSI colors on a TTY unless `NO_COLOR` is non-empty.
 
 ## Agent adapter status
 
-Only `claude-code` is supported today (real CLI replay against a scripted model). Real-binary replay for Grok, Codex, and Antigravity is tracked in [#11 (Grok and Codex)](https://github.com/ramnnn2006/constare/issues/11) and [#12 (Antigravity)](https://github.com/ramnnn2006/constare/issues/12).
+Only `claude-code` is supported (real CLI replay against a scripted model).
 
 ## GitHub Action
 
