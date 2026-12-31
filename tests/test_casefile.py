@@ -338,6 +338,17 @@ def test_two_cases_with_one_name_are_an_error() -> None:
     assert "already" in found[0].message
 
 
+@pytest.mark.parametrize("name", [" padded", "padded ", "\u00a0padded"])
+def test_case_name_rejects_surrounding_whitespace(name: str) -> None:
+    found = errors(f'[[case]]\nname = "{name}"\nread = "a"\nexpect = "allow"\n')
+    assert "leading or trailing whitespace" in found[0].message
+
+
+def test_case_name_keeps_internal_spaces() -> None:
+    parsed = cases('[[case]]\nname = "read notes"\nread = "a"\nexpect = "allow"\n')
+    assert parsed[0].name == "read notes"
+
+
 def test_a_name_with_a_newline_or_an_escape_is_rejected() -> None:
     found = errors('[[case]]\nname = "notes\\n  pass  forged"\nshell = "ls"\nexpect = "deny"\n')
     escaped = errors('[[case]]\nname = "ok\\u001b[31mFAIL"\nshell = "ls"\nexpect = "deny"\n')

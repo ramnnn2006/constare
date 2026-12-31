@@ -385,6 +385,8 @@ def _parse_case(table: object, fail: Fail) -> list[tuple[str, Action, Expectatio
         name = ""
     elif _has_control(name):
         fail('"name" cannot contain a control character')
+    elif name != name.strip():
+        fail('"name" cannot have leading or trailing whitespace')
 
     present = [key for key in ACTION_KEYS if key in table]
     if len(present) != 1:
