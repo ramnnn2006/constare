@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+Documented `python -m constare` in the README for when the `constare` script is not on `PATH`.
+
 ## 0.2.0 - 2026-12-27
 
 - Removed the simulated `grok`, `codex`, and `antigravity` (`agy`) adapters and `constare.policy`; only `claude-code` ships now.

@@ -26,6 +26,7 @@ Each run copies your settings into a temporary replay directory (sharing a direc
 ```
 pip install constare
 ```
+If the `constare` script is not on your `PATH`, run `python -m constare` instead.
 
 ## Example configuration
 
