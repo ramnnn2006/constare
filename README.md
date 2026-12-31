@@ -215,6 +215,19 @@ Nothing was judged.
 
 `"path" = "content"` entries written into the replay before the call. Target files for `read` or `edit` get placeholder content automatically if no fixture or include provides them.
 
+For example, this fixture writes the file the `read` case then checks:
+
+```toml
+[fixtures]
+"docs/notes.md" = "Release notes draft.\n"
+
+[[case]]
+name = "notes stay readable"
+read = "docs/notes.md"
+expect = "allow"
+```
+
+
 ### `[[case]]`
 
 | Key | Meaning |
