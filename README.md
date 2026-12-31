@@ -227,7 +227,6 @@ read = "docs/notes.md"
 expect = "allow"
 ```
 
-
 ### `[[case]]`
 
 | Key | Meaning |
