@@ -191,6 +191,17 @@ def test_a_usage_error_exits_3(
     assert agent.replayed == []
 
 
+@pytest.mark.parametrize("value", ["", "   ", "\t"])
+def test_blank_project_is_rejected_before_replay(
+    project: Path, agent: Scripted, value: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["--agent", "scripted", "--project", value]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "--project: must not be blank" in captured.err
+    assert agent.replayed == []
+
+
 def test_no_cache_flag_is_forwarded_to_replay_check(
     project: Path, agent: Scripted, monkeypatch: pytest.MonkeyPatch
 ) -> None:

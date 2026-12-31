@@ -51,13 +51,21 @@ def _write_stdout(text: str) -> None:
         sys.stdout.write(text.encode(encoding, errors="replace").decode(encoding))
 
 
+def _project_dir(value: str) -> Path:
+    if not value.strip():
+        raise argparse.ArgumentTypeError("must not be blank")
+    return Path(value)
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="constare",
         description="Check that a coding agent enforces the permission rules and hooks you wrote.",
     )
     parser.add_argument("targets", nargs="*", metavar="TARGET", help=_CASES_HELP)
-    parser.add_argument("--project", metavar="DIR", type=Path, help="the repository to test (default: the git root)")
+    parser.add_argument(
+        "--project", metavar="DIR", type=_project_dir, help="the repository to test (default: the git root)"
+    )
     parser.add_argument("--agent", metavar="NAME", default="claude-code", help=_AGENT_HELP)
     parser.add_argument("--format", choices=("human", "json"), default="human", help="output format (default: human)")
     parser.add_argument(
