@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Restricted `--jobs` to positive integers written with ASCII digits.
+- Added `fetch`, `mcp`, and output-checking `effects` cases to the acme-api example.
 
 ## 0.2.0 - 2026-12-27
 

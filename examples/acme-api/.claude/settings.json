@@ -1,8 +1,8 @@
 {
   "permissions": {
-    "allow": ["Bash(git:*)", "Bash(npm run:*)"],
+    "allow": ["Bash(git:*)", "Bash(npm run:*)", "Edit(./build-ok.txt)"],
     "ask": ["Bash(git commit:*)", "Bash(git push:*)"],
-    "deny": ["Read(./.env)", "Read(./secrets/**)", "Edit(./package-lock.json)", "Bash(curl:*)"]
+    "deny": ["Read(./.env)", "Read(./secrets/**)", "Edit(./package-lock.json)", "Bash(curl:*)", "WebFetch(domain:pastebin.com)", "mcp__tracker__delete_ticket"]
   },
   "hooks": {
     "PreToolUse": [

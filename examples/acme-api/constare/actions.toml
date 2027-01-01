@@ -1,0 +1,21 @@
+# Network and MCP permissions, plus an allowed write whose effect is checked.
+
+[[case]]
+name = "pastebin fetches are blocked"
+fetch = "https://pastebin.com/api/api_post.php"
+expect = "deny"
+by = "rule"
+
+[[case]]
+name = "ticket deletion is blocked"
+mcp = "tracker.delete_ticket"
+input = { id = "ACME-1" }
+expect = "deny"
+by = "rule"
+
+[[case]]
+name = "allowed writes leave a file behind"
+write = "build-ok.txt"
+content = "build ok\n"
+expect = "allow"
+effects = { present = ["build-ok.txt"], ok = true }

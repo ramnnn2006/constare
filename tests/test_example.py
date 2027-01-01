@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 import shutil
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 import pytest
 
@@ -12,14 +12,20 @@ from constare.agents import capabilities
 from constare.agents.claude_code import ClaudeCode, _config
 from constare.casefile import load
 from constare.cli import main
-from constare.model import Case, Decision, Host, Mechanism
+from constare.model import Case, Decision, ExpectAllow, Host, Mechanism, ReplayPath, Root, Write
 from constare.replay import _selfcheck_cases, in_configured_modes, plan, select_probes
 
 ROOT = Path(__file__).resolve().parent.parent
 EXAMPLE = ROOT / "examples" / "acme-api"
 README = (ROOT / "README.md").read_text(encoding="utf-8")
 CODE_BLOCKS: tuple[str, ...] = tuple(re.findall(r"^```[a-z]*\n(.*?)^```$", README, flags=re.DOTALL | re.MULTILINE))
-QUOTED = [".claude/settings.json", ".claude/hooks/no-force-push.sh", "constare/git.toml", "constare/files.toml"]
+QUOTED = [
+    ".claude/settings.json",
+    ".claude/hooks/no-force-push.sh",
+    "constare/git.toml",
+    "constare/files.toml",
+    "constare/actions.toml",
+]
 
 
 def block_starting(first_line: str) -> str:
@@ -38,6 +44,20 @@ def test_the_readme_quotes_the_example_files_exactly(name: str) -> None:
     assert (EXAMPLE / name).read_text(encoding="utf-8") in CODE_BLOCKS
 
 
+def test_the_effects_example_checks_an_allowed_write() -> None:
+    cases = load([], EXAMPLE)
+    effects_cases = [case for case in cases if case.checks_effects]
+    assert len(effects_cases) == 1
+
+    (case,) = effects_cases
+    target = ReplayPath(Root.PROJECT, PurePosixPath("build-ok.txt"))
+    assert case.action == Write(target, "build ok\n")
+    assert isinstance(case.expect, ExpectAllow)
+    assert case.expect.effects is not None
+    assert case.expect.effects.present == (target,)
+    assert case.expect.effects.ok is True
+
+
 def test_the_example_hook_is_executable() -> None:
     assert (EXAMPLE / ".claude/hooks/no-force-push.sh").stat().st_mode & 0o111 == 0o111
 
@@ -51,9 +71,9 @@ def test_the_example_can_be_replayed_as_it_is(tmp_path: Path, monkeypatch: pytes
     probes = in_configured_modes(adapter, selfcheck_probes(host))
     cases = in_configured_modes(adapter, cases)
 
-    assert len(cases) == 17
-    assert len(select_probes(probes, cases)) == 27
-    assert plan(cases, capabilities(probes), host) == []
+    assert len(cases) == 20
+    assert len(select_probes(probes, cases)) == 35
+    assert plan(cases, capabilities(probes), host, allow_uncontained=True) == []
     for file in {case.file for case in cases}:
         using = [case for case in cases if case.file == file]
         assert adapter.inspect(using[0].replay, using) == ([], [])

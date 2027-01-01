@@ -261,18 +261,19 @@ def readme_block(first_line: str) -> list[str]:
 def test_the_example_run_in_the_readme_is_what_constare_prints(
     agent_binary: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    code = main(["--project", str(EXAMPLE)])
+    # An in-process CLI call cannot enter the namespace; permit the write-effects case uncontained.
+    code = main(["--project", str(EXAMPLE), "--uncontained"])
 
     printed = capsys.readouterr().out.splitlines()
     shown = readme_block("$ constare --project examples/acme-api")
     first, last = (
-        shown.index("constare/files.toml  (layers: project)"),
-        shown.index("17 cases: 16 passed, 1 failed (5.0s)"),
+        shown.index("constare/actions.toml  (layers: project)"),
+        shown.index("20 cases: 19 passed, 1 failed (5.0s)"),
     )
     assert code == 1
     assert CONTAINMENT.sub("", printed[0]) == CONTAINMENT.sub("", shown[1]).replace("2.1.322", printed[0].split()[4])
     assert printed[printed.index(shown[first]) : -1] == shown[first:last]
-    assert printed[-1].startswith("17 cases: 16 passed, 1 failed (")
+    assert printed[-1].startswith("20 cases: 19 passed, 1 failed (")
 
 
 def test_the_part_of_the_example_without_the_gap_passes(agent_binary: Path, capsys: pytest.CaptureFixture[str]) -> None:
