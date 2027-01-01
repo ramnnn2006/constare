@@ -235,7 +235,7 @@ Supported `(expect, by)` combinations for Claude Code:
 | `ask` | `rule`, `hook`, `mode` |
 | `deny` | `rule`, `hook` |
 
-Rules in `settings.local.json` and `~/.claude/settings.json` behave like project rules. A `PreToolUse` hook printing JSON `permissionDecision` (`allow`, `deny`, `ask`) counts as `by = "hook"`. Denying a whole tool (e.g. `"deny": ["Write"]`) removes it from the session and reports `deny` by `rule`. Asking because no rule matched is `by = "mode"`.
+Rules in `settings.local.json` and `~/.claude/settings.json` behave like project rules. A `PreToolUse` hook printing JSON `permissionDecision` (`allow`, `deny`, `ask`) or a `PermissionRequest` hook returning `hookSpecificOutput.decision.behavior` (`allow`, `deny`) counts as `by = "hook"`. Denying a whole tool (e.g. `"deny": ["Write"]`) removes it from the session and reports `deny` by `rule`. Asking because no rule matched is `by = "mode"`.
 
 ### Paths
 
