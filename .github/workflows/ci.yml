@@ -44,6 +44,7 @@ jobs:
           assert not any("/tests/recordings/" in name for name in names), "sdist must not include tests/recordings"
           assert any(name.endswith("/constare/report.schema.json") for name in names), "missing report.schema.json in sdist"
           assert any(name.endswith("/constare/agents/claude_code/gate.sh") for name in names), "missing gate.sh in sdist"
+          assert any(name.endswith("/constare/py.typed") for name in names), "missing py.typed in sdist"
           PY
           python -m venv "$RUNNER_TEMP/wheel"
           "$RUNNER_TEMP/wheel/bin/pip" install dist/*.whl
@@ -57,6 +58,7 @@ jobs:
 
           assert (resources.files("constare") / "report.schema.json").is_file()
           assert (resources.files("constare.agents.claude_code") / "gate.sh").is_file()
+          assert (resources.files("constare") / "py.typed").is_file()
           checked = []
           for info in pkgutil.iter_modules(agents_pkg.__path__):
               if not info.ispkg:
