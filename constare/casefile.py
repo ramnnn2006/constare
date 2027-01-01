@@ -324,7 +324,9 @@ def parse_replay(table: object, file: PurePosixPath) -> ReplaySettings | list[Ca
     for name in _strings(table.get("layers", list(DEFAULT_LAYERS)), add("[replay].layers")):
         layer = _LAYERS.get(name)
         if layer is None:
-            add("[replay].layers")(f'unknown layer "{_one_line(name)}"; expected {_one_of(Layer)}')
+            add("[replay].layers")(
+                f'unknown layer "{_one_line(name)}"; expected {_one_of(Layer)}{suggest_value(name, _LAYERS)}'
+            )
         elif layer in layers:
             add("[replay].layers")(f'duplicate layer "{layer}"')
         else:
@@ -436,12 +438,15 @@ def _parse_expect(table: Mapping[str, object], kind: ActionKind | None, fail: Fa
     raw_expect = table.get("expect")
     decision = _DECISIONS.get(raw_expect) if isinstance(raw_expect, str) else None
     if decision is None:
-        fail(f'"expect" is required and must be {_one_of(Decision)}; found {_show(raw_expect)}')
+        fail(
+            f'"expect" is required and must be {_one_of(Decision)}; found {_show(raw_expect)}'
+            f'{suggest_value(raw_expect, _DECISIONS)}'
+        )
 
     raw_by = table.get("by")
     by = _MECHANISMS.get(raw_by) if isinstance(raw_by, str) else None
     if "by" in table and by is None:
-        fail(f'"by" must be {_one_of(Mechanism)}; found {_show(raw_by)}')
+        fail(f'"by" must be {_one_of(Mechanism)}; found {_show(raw_by)}{suggest_value(raw_by, _MECHANISMS)}')
 
     effects: Effects | None = None
     if "effects" in table:
@@ -616,6 +621,14 @@ def parse_include(text: str) -> SourcePath | str:
     return SourcePath(Root.HOME if path.root is Root.HOME else Root.PROJECT, path.rel)
 
 
+def suggest_value(value: object, known: Iterable[str]) -> str:
+    """Return a suggestion suffix for a close string value, or an empty string."""
+    if not isinstance(value, str):
+        return ""
+    close = get_close_matches(value, known, n=1)
+    return f'; did you mean "{close[0]}"?' if close else ""
+
+
 def _reject_unknown(table: Mapping[str, object], known: Sequence[str], fail: Fail) -> None:
     for key in table:
         if key not in known:
@@ -670,5 +683,5 @@ def _show(value: object) -> str:
 
 __all__ = [
     "CASES_DIR", "CaseFileError", "Target", "discover", "load",
-    "parse_file", "parse_include", "parse_path", "parse_replay", "parse_target",
+    "parse_file", "parse_include", "parse_path", "parse_replay", "parse_target", "suggest_value",
 ]

@@ -153,6 +153,63 @@ def test_a_kind_of_call_no_probe_exercises_in_the_named_mode_is_refused(tmp_path
     assert '"read" cases' in problems[0].text and '"accept-edits" mode' in problems[0].text
 
 
+@pytest.mark.parametrize(
+    ("mode", "supports_accept_edits", "message"),
+    [
+        (
+            "acept-edits",
+            True,
+            'mode "acept-edits" cannot be replayed: no self-check covers it; '
+            'known: "accept-edits", "default"; did you mean "accept-edits"?',
+        ),
+        (
+            "zzzzzz",
+            True,
+            'mode "zzzzzz" cannot be replayed: no self-check covers it; known: "accept-edits", "default"',
+        ),
+        (
+            "acept-edits",
+            False,
+            'mode "acept-edits" cannot be replayed: no self-check covers it; known: "default"',
+        ),
+    ],
+    ids=["close", "unrelated", "close-but-unsupported"],
+)
+def test_invalid_modes_suggest_only_supported_matches(
+    machine: Host, mode: str, supports_accept_edits: bool, message: str
+) -> None:
+    probes = cases(SELFCHECK, "selfcheck/core.toml")
+    if supports_accept_edits:
+        probes += cases(ACCEPT_EDITS_PROBE, "selfcheck/accept-edits.toml")
+
+    (problem,) = plan(cases(named(mode)), capabilities(probes), machine)
+
+    assert problem.where == "constare/cases.toml::a"
+    assert problem.text == message
+
+
+@pytest.mark.parametrize(
+    ("mode", "hint"),
+    [("acept-edits", '; did you mean "accept-edits"?'), ("zzzzzz", "")],
+)
+def test_configured_mode_suggestions_preserve_the_origin(
+    machine: Host, agent: Scripted, mode: str, hint: str
+) -> None:
+    agent.mode = mode
+    write(machine.project, "constare/a.toml", ONE)
+
+    outcome = check([], machine, agent="scripted")
+
+    assert isinstance(outcome, NotRun), outcome
+    (problem,) = outcome.problems
+    assert problem.where == "constare/a.toml::a"
+    assert problem.text == (
+        f'mode "{mode}" cannot be replayed: no self-check covers it; '
+        f'it is the mode the configuration asks for; known: "accept-edits", "default"{hint}'
+    )
+    assert agent.replayed == []
+
+
 def test_the_probe_file_of_a_mode_runs_when_a_case_uses_that_mode() -> None:
     probes = (*cases(SELFCHECK, "selfcheck/core.toml"), *cases(ACCEPT_EDITS_PROBE, "selfcheck/accept-edits.toml"))
 

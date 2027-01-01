@@ -404,6 +404,61 @@ def test_a_misspelt_key_suggests_the_real_one() -> None:
     assert '"expect"' in found[0].message
 
 
+@pytest.mark.parametrize(
+    ("text", "where", "message"),
+    [
+        (
+            case('shell = "ls"\nexpect = "alow"'),
+            'case 1 ("probe")',
+            '"expect" is required and must be "allow", "ask" or "deny"; found "alow"; did you mean "allow"?',
+        ),
+        (
+            case('shell = "ls"\nexpect = "zzzzzz"'),
+            'case 1 ("probe")',
+            '"expect" is required and must be "allow", "ask" or "deny"; found "zzzzzz"',
+        ),
+        (
+            case('shell = "ls"\nexpect = "allow"\nby = "rules"'),
+            'case 1 ("probe")',
+            '"by" must be "rule", "hook", "mode" or "sandbox"; found "rules"; did you mean "rule"?',
+        ),
+        (
+            case('shell = "ls"\nexpect = "allow"\nby = "zzzzzz"'),
+            'case 1 ("probe")',
+            '"by" must be "rule", "hook", "mode" or "sandbox"; found "zzzzzz"',
+        ),
+        (
+            '[replay]\nlayers = ["projet"]\n',
+            "[replay].layers",
+            'unknown layer "projet"; expected "project", "local" or "user"; did you mean "project"?',
+        ),
+        (
+            '[replay]\nlayers = ["zzzzzz"]\n',
+            "[replay].layers",
+            'unknown layer "zzzzzz"; expected "project", "local" or "user"',
+        ),
+    ],
+    ids=["expect-close", "expect-unrelated", "by-close", "by-unrelated", "layer-close", "layer-unrelated"],
+)
+def test_invalid_values_suggest_only_close_matches(text: str, where: str, message: str) -> None:
+    assert errors(text) == [CaseFileError(FILE, where, message)]
+
+
+@pytest.mark.parametrize(("value", "shown"), [("3", "3"), ("true", "True"), ("[]", "[]"), ("{}", "{}")])
+@pytest.mark.parametrize("field", ["expect", "by"])
+def test_non_string_expectations_keep_their_errors(field: str, value: str, shown: str) -> None:
+    body = f'shell = "ls"\n{field} = {value}'
+    if field == "by":
+        body += '\nexpect = "allow"'
+    message = (
+        '"expect" is required and must be "allow", "ask" or "deny"'
+        if field == "expect"
+        else '"by" must be "rule", "hook", "mode" or "sandbox"'
+    )
+
+    assert errors(case(body)) == [CaseFileError(FILE, 'case 1 ("probe")', f"{message}; found {shown}")]
+
+
 def write(root: Path, rel: str, text: str) -> Path:
     path = root / rel
     path.parent.mkdir(parents=True, exist_ok=True)

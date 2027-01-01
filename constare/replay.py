@@ -207,7 +207,11 @@ def plan(cases: Sequence[Case], caps: Capabilities, host: Host, allow_uncontaine
         if mode not in caps.modes:
             known = ", ".join(f'"{m}"' for m in sorted(caps.modes))
             origin = "; it is the mode the configuration asks for" if case.replay.mode_from_config else ""
-            add(Problem(case.id, f'mode "{mode}" cannot be replayed: no self-check covers it{origin}; known: {known}'))
+            add(Problem(
+                case.id,
+                f'mode "{mode}" cannot be replayed: no self-check covers it{origin}; known: {known}'
+                f'{casefile.suggest_value(mode, caps.modes)}',
+            ))
         elif (case.kind, eff) in caps.kinds and (case.kind, eff, mode) not in caps.replays:
             what = f'"{case.kind}" cases{" with effects" if eff else ""}'
             add(Problem(case.id, f'{what} cannot be replayed in "{mode}" mode: no self-check covers them there'))
