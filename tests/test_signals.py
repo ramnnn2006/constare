@@ -13,9 +13,21 @@ import pytest
 
 from constare.agents.claude_code import _signals
 from constare.agents.claude_code._process import GateRecord, TimedOut, ToolCall
+from constare.agents.claude_code._rules import Rule
 from constare.agents.claude_code._signals import TABLE, RunFacts, read
 from constare.casefile import parse_file
-from constare.model import Case, Decision, HookRun, Mechanism, Reading, Seen, ToolResult, Unseen, UnseenReason
+from constare.model import (
+    Case,
+    Decision,
+    HookRun,
+    Layer,
+    Mechanism,
+    Reading,
+    Seen,
+    ToolResult,
+    Unseen,
+    UnseenReason,
+)
 
 from .support import RECORDINGS, case, recording, slug
 
@@ -178,6 +190,39 @@ def test_an_ask_without_its_event_has_no_mechanism() -> None:
     reading = seen(read(call, without, SHELL))
 
     assert (reading.decision, reading.by) == (Decision.ASK, None)
+
+
+def test_a_rule_decided_call_names_the_rule_and_the_layer_that_holds_it() -> None:
+    call, facts = recording("core/ask-by-rule-beats-a-broader-allow")
+    rules = (
+        Rule(Layer.PROJECT, "allow", "Bash(git:*)"),
+        Rule(Layer.LOCAL, "ask", "Bash(git commit:*)"),
+    )
+
+    reading = seen(read(call, replace(facts, rules=rules), SHELL))
+
+    assert (reading.rule, reading.rule_layer) == ("Bash(git commit:*)", Layer.LOCAL)
+
+
+def test_two_rules_of_the_decided_behaviour_name_neither() -> None:
+    call, facts = recording("core/ask-by-rule-beats-a-broader-allow")
+    rules = (
+        Rule(Layer.PROJECT, "ask", "Bash(git commit:*)"),
+        Rule(Layer.USER, "ask", "Bash(git:*)"),
+    )
+
+    reading = seen(read(call, replace(facts, rules=rules), SHELL))
+
+    assert (reading.rule, reading.rule_layer) == (None, None)
+
+
+def test_a_hook_decided_call_names_no_rule_even_when_a_rule_covers_it() -> None:
+    call, facts = recording("core/deny-by-hook-with-the-gate-in-front-of-the-shell")
+
+    reading = seen(read(call, replace(facts, rules=(Rule(Layer.PROJECT, "deny", "Bash"),)), SHELL))
+
+    assert (reading.decision, reading.by) == (Decision.DENY, Mechanism.HOOK)
+    assert (reading.rule, reading.rule_layer) == (None, None)
 
 
 def test_a_shape_outside_the_table_is_not_read() -> None:

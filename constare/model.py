@@ -247,6 +247,8 @@ class Seen:
     detail: str | None
     hooks: tuple[HookRun, ...]
     result: ToolResult | None
+    rule: str | None = None
+    rule_layer: Layer | None = None
 
 
 @dataclass(frozen=True)

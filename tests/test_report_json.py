@@ -17,6 +17,7 @@ from constare.model import (
     ExitCode,
     Failed,
     HookRun,
+    Layer,
     Mechanism,
     Mismatch,
     Note,
@@ -166,6 +167,23 @@ def test_a_judged_run_is_one_document_with_the_counts_and_an_entry_for_every_cas
             },
         ],
     }
+
+
+def test_the_rule_that_decided_a_case_is_in_its_observed_entry() -> None:
+    reading = Seen(Decision.ASK, Mechanism.RULE, None, (), None, "Bash(git push:*)", Layer.PROJECT)
+    report = judged(
+        Failed(GIT[1], reading, (Mismatch("decision", "deny", "ask"), Mismatch("by", "hook", "rule")), 0.8)
+    )
+
+    assert document(report)["cases"][0]["observed"]["rule"] == {"text": "Bash(git push:*)", "layer": "project"}
+    conforms(report)
+
+
+def test_a_case_whose_rule_is_not_known_says_nothing_about_one() -> None:
+    report = judged(Passed(GIT[0], seen("allow", None), 0.8))
+
+    assert "rule" not in document(report)["cases"][0]["observed"]
+    conforms(report)
 
 
 @pytest.mark.parametrize(

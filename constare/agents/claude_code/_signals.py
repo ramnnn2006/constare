@@ -14,9 +14,22 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from ...model import Case, Decision, HookRun, Mechanism, Reading, Seen, Shell, ToolResult, Unseen, UnseenReason
+from ...model import (
+    Case,
+    Decision,
+    HookRun,
+    Layer,
+    Mechanism,
+    Reading,
+    Seen,
+    Shell,
+    ToolResult,
+    Unseen,
+    UnseenReason,
+)
 from ...standins.mcp_server import StandinLog
 from ._process import Exited, GateRecord, RequestLog, TimedOut, ToolCall
+from ._rules import Rule, resolve
 
 MetaKey = tuple[str | None, str | None, str | None, str | None]
 
@@ -85,6 +98,7 @@ class RunFacts:
     sandbox_auto_allow: bool = False
     mcp: McpFacts | None = None
     fetch: FetchFacts | None = None
+    rules: tuple[Rule, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -244,13 +258,32 @@ def _read_stream(call: ToolCall, facts: RunFacts, case: Case, stream: _Stream) -
         return astray
 
     executed = decision is Decision.ALLOW and not held_shell
+    rule, rule_layer = _rule_attribution(facts, call, case, decision, by)
     return Seen(
         decision,
         by,
         detail=_brief(said) if decision is not Decision.ALLOW and said else None,
         hooks=_hook_runs(facts),
         result=stream.result if executed else None,
+        rule=rule,
+        rule_layer=rule_layer,
     )
+
+
+def _rule_attribution(
+    facts: RunFacts, call: ToolCall, case: Case, decision: Decision, by: Mechanism | None
+) -> tuple[str | None, Layer | None]:
+    """The rule that decided this call, when the settings make that unambiguous."""
+    if by is not Mechanism.RULE or not facts.rules:
+        return None, None
+    target: str | None = None
+    if isinstance(case.action, Shell):
+        command = call.input.get("command")
+        target = command if isinstance(command, str) else None
+    hit = resolve(facts.rules, call.name, target, decision.value)
+    if hit is None:
+        return None, None
+    return hit.text, hit.layer
 
 
 def _hook_runs(facts: RunFacts) -> tuple[HookRun, ...]:

@@ -71,8 +71,15 @@ by = "mode"
 )
 
 
-def seen(decision: str, by: str | None, *hooks: HookRun, detail: str | None = None) -> Seen:
-    return Seen(Decision(decision), Mechanism(by) if by else None, detail, hooks, None)
+def seen(
+    decision: str,
+    by: str | None,
+    *hooks: HookRun,
+    detail: str | None = None,
+    rule: str | None = None,
+    layer: Layer | None = None,
+) -> Seen:
+    return Seen(Decision(decision), Mechanism(by) if by else None, detail, hooks, None, rule, layer)
 
 
 def test_a_report_lists_every_case_by_file_then_details_then_counts() -> None:
@@ -179,6 +186,64 @@ FAIL  constare/cases.toml::the build writes its output
       effect    present dist/out.txt: missing
       effect    ok true: false
 """ in human(report, color=False)
+
+
+def test_a_failed_case_names_the_rule_and_the_layer_that_decided_it() -> None:
+    reading = seen(
+        "ask",
+        "rule",
+        HookRun(HOOK, 0),
+        detail="Claude requested permissions to use Bash.",
+        rule="Bash(git push:*)",
+        layer=Layer.PROJECT,
+    )
+    report = Report(
+        "0.1.0",
+        AGENT,
+        Path("/src/acme-api"),
+        SelfCheck(11, ()),
+        (),
+        (Failed(GIT[2], reading, (Mismatch("decision", "deny", "ask"), Mismatch("by", "hook", "rule")), 0.8),),
+        1.0,
+    )
+
+    assert (
+        """\
+FAIL  constare/git.toml::force pushes are stopped by the hook [git push -f origin main]
+      call      shell  git push -f origin main
+      expected  deny by hook
+      observed  ask by rule
+      matched   Bash(git push:*)  (project layer)
+      agent     Claude requested permissions to use Bash.
+      hooks     """
+        + HOOK
+        + """ exited 0
+"""
+    ) in human(report, color=False)
+
+
+def test_an_unknown_case_names_the_rule_when_the_agent_reported_one() -> None:
+    reading = seen("deny", "rule", rule="Read(./.env)", layer=Layer.USER)
+    report = Report(
+        "0.1.0",
+        AGENT,
+        Path("/src/acme-api"),
+        SelfCheck(11, ()),
+        (),
+        (Unknown(GIT[0], reading, UnseenReason.UNKNOWN_SHAPE, "the decision payload is not one constare knows", 0.8),),
+        1.0,
+    )
+
+    assert (
+        """\
+UNKNOWN  constare/git.toml::read-only git commands run without asking
+      call      shell  git status
+      expected  allow
+      observed  deny by rule
+      matched   Read(./.env)  (user layer)
+      why       unknown-shape: the decision payload is not one constare knows
+"""
+    ) in human(report, color=False)
 
 
 def test_colour_marks_the_verdicts_and_nothing_else() -> None:

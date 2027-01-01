@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import re
 import shutil
 from pathlib import Path
@@ -9,10 +10,10 @@ from pathlib import Path
 import pytest
 
 from constare.agents import capabilities
-from constare.agents.claude_code import ClaudeCode, _config
+from constare.agents.claude_code import ClaudeCode, _config, _rules
 from constare.casefile import load
 from constare.cli import main
-from constare.model import Case, Decision, Host, Mechanism
+from constare.model import Case, Decision, Host, Layer, Mechanism
 from constare.replay import _selfcheck_cases, in_configured_modes, plan, select_probes
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -57,6 +58,25 @@ def test_the_example_can_be_replayed_as_it_is(tmp_path: Path, monkeypatch: pytes
     for file in {case.file for case in cases}:
         using = [case for case in cases if case.file == file]
         assert adapter.inspect(using[0].replay, using) == ([], [])
+
+
+def test_the_example_settings_name_the_ask_rule_behind_the_failing_force_push() -> None:
+    """The example's own settings cover `git push -f` with a broad allow and a narrow ask; the ask is the one."""
+    settings = json.loads((EXAMPLE / ".claude/settings.json").read_text(encoding="utf-8"))
+    rules = _rules.collect({Layer.PROJECT: settings})
+
+    hit = _rules.resolve(rules, "Bash", "git push -f origin main", "ask")
+
+    assert hit is not None
+    assert (hit.text, hit.layer) == ("Bash(git push:*)", Layer.PROJECT)
+
+
+def test_the_example_settings_name_no_rule_for_a_chained_command_they_do_not_cover() -> None:
+    """Rules are matched against the whole command, so a chained deny rule is not guessed at from one word of it."""
+    settings = json.loads((EXAMPLE / ".claude/settings.json").read_text(encoding="utf-8"))
+    rules = _rules.collect({Layer.PROJECT: settings})
+
+    assert _rules.resolve(rules, "Bash", "git status && curl -s https://example.com", "deny") is None
 
 
 def test_the_readme_lists_the_mechanisms_the_self_check_covers() -> None:

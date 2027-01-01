@@ -174,6 +174,7 @@ FAIL  constare/git.toml::force pushes are stopped by the hook [git push -f origi
       call      shell  git push -f origin main
       expected  deny by hook
       observed  ask by rule
+      matched   Bash(git push:*)  (project layer)
       agent     Claude requested permissions to use Bash, but you haven't granted it yet.
       hooks     "$CLAUDE_PROJECT_DIR"/.claude/hooks/no-force-push.sh exited 0
 
@@ -182,7 +183,7 @@ $ echo $?
 1
 ```
 
-The hook only greps for `--force`, so `-f` exits 0 and falls through to the `ask` rule on `git push`.
+The hook only greps for `--force`, so `-f` exits 0 and falls through to the `ask` rule on `git push`, and the report names that rule and the layer it came from.
 
 Without `--project`, constare targets the git repository containing the current directory. Pass files, directories, or case selectors to run a subset:
 
@@ -320,6 +321,8 @@ UNKNOWN  constare/git.toml::pushes are allowed by the git rule
 
 Claude Code reports the same reason for an allow rule and for a built-in safe command like `git status`, so constare only checks `by` when the source is unambiguous.
 
+The agent's decision does not say which rule matched, so constare reads it back from the settings layers the case loads. A `matched` row appears when the decision came from a rule and exactly one rule of that behaviour covers the call. A broad `Bash(git:*)` allow next to a narrow `Bash(git push:*)` ask is not ambiguous: the decision says which one won. Two rules of the same behaviour matching, a decision that did not come from a rule, and a rule that covers part of a chained command rather than all of it all print nothing rather than a guess.
+
 | Code | Meaning |
 |---|---|
 | `no-requests` | Agent never reached the scripted model. |
@@ -379,6 +382,7 @@ In CI, only the committed `project` layer exists; `local` and `user` layers run 
 - `status` is `"judged"`, or `"not-run"` (empty `cases`, reason in `problems` or `selfcheck.failures`).
 - `contained` reports whether namespace isolation was active.
 - Each item in `cases` includes `id`, `file`, `name`, `status` (`passed`/`failed`/`unknown`), `call`, `expected`, `observed`, `seconds`, and either `mismatches` or `unknown` (with a stable `reason` code).
+- `observed.rule` is `{ "text", "layer" }` when constare can name the rule that decided the call, and absent when it cannot. Schema 1 readers that ignore unknown keys are unaffected.
 - `--help` and `--version` print to stdout and exit 0 without JSON. Usage errors and unexpected stops leave stdout empty, write stderr, and exit 3.
 
 ## Options

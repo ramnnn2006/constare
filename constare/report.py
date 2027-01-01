@@ -209,8 +209,15 @@ def _said(reading: Seen) -> list[str]:
     return lines + [_row("hooks", f"{hook.command} exited {hook.exit_code}") for hook in reading.hooks]
 
 
+def _matched(reading: Seen) -> list[str]:
+    if reading.rule is None or reading.rule_layer is None:
+        return []
+    return [_row("matched", f"{reading.rule}  ({reading.rule_layer} layer)")]
+
+
 def _failed(verdict: Failed) -> list[str]:
     lines = [*_detail_head(verdict.case), _row("observed", _with_by(verdict.reading.decision, verdict.reading.by))]
+    lines += _matched(verdict.reading)
     lines += [
         _row("effect", f"{mismatch.what} {mismatch.expected}: {mismatch.observed}")
         for mismatch in verdict.mismatches
@@ -223,6 +230,7 @@ def _unknown(verdict: Unknown) -> list[str]:
     lines = _detail_head(verdict.case)
     if isinstance(verdict.reading, Seen):
         lines.append(_row("observed", _with_by(verdict.reading.decision, verdict.reading.by)))
+        lines += _matched(verdict.reading)
     lines.append(_row("why", f"{verdict.reason}: {verdict.detail}"))
     return lines + (_said(verdict.reading) if isinstance(verdict.reading, Seen) else [])
 
@@ -338,10 +346,13 @@ def _expected_entry(expect: Expectation) -> JSON:
 def _observed_entry(reading: Reading) -> JSON:
     if not isinstance(reading, Seen):
         return None
-    return {
+    entry: dict[str, JSON] = {
         "decision": reading.decision.value,
         "by": reading.by.value if reading.by is not None else None,
         "detail": reading.detail,
         "hooks": [{"command": hook.command, "exit_code": hook.exit_code} for hook in reading.hooks],
         "result": {"ok": reading.result.ok, "text": reading.result.text} if reading.result is not None else None,
     }
+    if reading.rule is not None and reading.rule_layer is not None:
+        entry["rule"] = {"text": reading.rule, "layer": reading.rule_layer.value}
+    return entry

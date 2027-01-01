@@ -16,6 +16,7 @@ from typing import Any
 from ...model import Case, Host, Layer, Note, Problem, ReplayPath, ReplaySettings, Root, Shell
 from ...workspace import Workspace
 from ._process import config_dir
+from ._rules import Rule, collect
 
 PROJECT_CONFIG_DIR = ".claude"
 PROJECT_SETTINGS = ".claude/settings.json"
@@ -79,6 +80,19 @@ def _layer_settings(host: Host, user: Path) -> tuple[tuple[Layer, Path], ...]:
 
 def _replay_settings(ws: Workspace) -> tuple[Path, Path, Path]:
     return (ws.project / PROJECT_SETTINGS, ws.project / LOCAL_SETTINGS, config_dir(ws) / USER_SETTINGS)
+
+
+def installed_rules(ws: Workspace, layers: frozenset[Layer]) -> tuple[Rule, ...]:
+    """Every permission rule in the settings layers this replay loads, tagged with its layer."""
+    paths = dict(zip((Layer.PROJECT, Layer.LOCAL, Layer.USER), _replay_settings(ws), strict=True))
+    settings: dict[Layer, Settings] = {}
+    for layer in (Layer.PROJECT, Layer.LOCAL, Layer.USER):
+        if layer not in layers:
+            continue
+        loaded = _load(paths[layer])
+        if loaded is not None:
+            settings[layer] = loaded
+    return collect(settings)
 
 
 def _strictly_under(path: str, base: str) -> bool:

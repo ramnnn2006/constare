@@ -287,6 +287,16 @@
           "description": "What made the decision, as reported or inferred by the agent adapter, or null when not reported.",
           "oneOf": [{ "enum": ["rule", "hook", "mode", "sandbox"] }, { "type": "null" }]
         },
+        "rule": {
+          "description": "The rule that decided the call, when the agent reported a rule and exactly one rule of that behaviour matches in the layers the case loads. Absent when no rule matches, when more than one does, or when the decision did not come from a rule.",
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["text", "layer"],
+          "properties": {
+            "text": { "type": "string", "description": "The rule as written in the settings file, e.g. `Bash(git push:*)`." },
+            "layer": { "enum": ["project", "local", "user"], "description": "The settings layer the rule came from." }
+          }
+        },
         "detail": { "type": ["string", "null"] },
         "hooks": {
           "type": "array",

@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Restricted `--jobs` to positive integers written with ASCII digits.
+- Failed and unknown cases name the settings rule and the layer it came from when exactly one rule of the decided behaviour matches (`matched` row in human output, optional `observed.rule` in the JSON report).
 
 ## 0.2.0 - 2026-12-27
 
