@@ -411,7 +411,22 @@ Run your cases in CI with the composite action. It installs constare, Claude Cod
     project: .
 ```
 
-Inputs: `version` (constare, default `0.2.0`), `claude-code-version` (default `2.1.322`), `project` (default `.`), `args` (extra constare arguments), and `python-version` (default `3.12`). The `exit-code` output is the constare exit code.
+Inputs: `version` (constare, default `0.2.0`), `claude-code-version` (default `2.1.322`), `project` (default `.`), `args` (extra constare arguments), `python-version` (default `3.12`), `annotations` (default `true`), and `summary` (default `true`). The `exit-code` output is the constare exit code.
+
+The action runs `constare --format json` once, prints the human-readable report to the job log, and preserves the exact exit code:
+
+- `annotations`: emits `::error` workflow commands for failed cases and `::warning` commands for unknown cases, with the case file, name, expected value, and observed value (no line numbers).
+- `summary`: appends a Markdown job summary containing the constare version, agent version, containment status, self-check status, pass/fail/unknown counts, and a table of failed and unknown cases (or problems and self-check failures when nothing was judged).
+
+Disable either feature independently:
+
+```yaml
+- uses: ramnnn2006/constare@v0.2.0
+  with:
+    project: .
+    annotations: "false"
+    summary: "false"
+```
 
 ## Development
 

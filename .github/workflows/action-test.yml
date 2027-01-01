@@ -27,6 +27,8 @@ jobs:
         id: example
         uses: ./
         continue-on-error: true
+        env:
+          CONSTARE_LOG_FILE: ${{ runner.temp }}/example-action.log
         with:
           # Install this checkout, so the test does not depend on PyPI.
           version: ./
@@ -36,24 +38,44 @@ jobs:
         env:
           OUTCOME: ${{ steps.example.outcome }}
           EXIT_CODE: ${{ steps.example.outputs.exit-code }}
+          CONSTARE_LOG_FILE: ${{ runner.temp }}/example-action.log
         run: |
           set -euo pipefail
           echo "outcome=$OUTCOME exit-code=$EXIT_CODE"
           test "$OUTCOME" = "failure"
           test "$EXIT_CODE" = "1"
+          test -s "$CONSTARE_LOG_FILE"
+          grep -q '^::error file=constare/git\.toml,title=FAIL%3A force pushes are stopped by the hook::' "$CONSTARE_LOG_FILE"
+          grep -q 'expected deny by hook, observed ask by rule' "$CONSTARE_LOG_FILE"
+          ! grep -q '^::warning ' "$CONSTARE_LOG_FILE"
+          test -s "$GITHUB_STEP_SUMMARY"
+          grep -q '## constare policy check' "$GITHUB_STEP_SUMMARY"
+          grep -q 'force pushes are stopped by the hook' "$GITHUB_STEP_SUMMARY"
+          grep -q 'deny by hook' "$GITHUB_STEP_SUMMARY"
+          grep -q 'ask by rule' "$GITHUB_STEP_SUMMARY"
 
-      - name: Run the passing subset
+      - name: Run the passing subset with annotations and summary disabled
         id: subset
         uses: ./
+        env:
+          CONSTARE_LOG_FILE: ${{ runner.temp }}/subset-action.log
         with:
           version: ./
           project: examples/acme-api
           args: examples/acme-api/constare/files.toml --quiet
+          annotations: "false"
+          summary: "false"
 
       - name: Check the subset result
         env:
           EXIT_CODE: ${{ steps.subset.outputs.exit-code }}
+          CONSTARE_LOG_FILE: ${{ runner.temp }}/subset-action.log
         run: |
           set -euo pipefail
           echo "exit-code=$EXIT_CODE"
           test "$EXIT_CODE" = "0"
+          test -s "$CONSTARE_LOG_FILE"
+          ! grep -q '^::error ' "$CONSTARE_LOG_FILE"
+          ! grep -q '^::warning ' "$CONSTARE_LOG_FILE"
+          grep -q 'cases: .*passed' "$CONSTARE_LOG_FILE"
+          test "$(grep -c '^## constare policy check$' "$GITHUB_STEP_SUMMARY")" = "1"
