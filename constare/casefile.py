@@ -121,7 +121,7 @@ def _canonical(path: Path) -> Path:
 
 
 def _scan_toml(directory: Path) -> list[Path]:
-    """Find `*.toml` entries under `directory`, skipping `*.toml` dirs and keeping broken symlinks."""
+    """Find `*.toml` entries (case-insensitively) under `directory`, skipping dirs and keeping broken symlinks."""
     try:
         base = directory.resolve(strict=True)
     except OSError:
@@ -133,13 +133,13 @@ def _scan_toml(directory: Path) -> list[Path]:
             with os.scandir(stack.pop()) as entries:
                 for entry in entries:
                     if entry.is_symlink():
-                        if entry.name.endswith(".toml"):
+                        if entry.name.lower().endswith(".toml"):
                             resolved = _canonical(Path(entry.path))
                             if not resolved.is_dir():
                                 found.add(resolved)
                     elif entry.is_dir(follow_symlinks=False):
                         stack.append(Path(entry.path))
-                    elif entry.name.endswith(".toml"):
+                    elif entry.name.lower().endswith(".toml"):
                         found.add(Path(entry.path))
         except OSError:
             continue

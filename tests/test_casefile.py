@@ -439,6 +439,23 @@ def test_a_project_without_case_files_loads_nothing(tmp_path: Path) -> None:
     assert load([], tmp_path) == ()
 
 
+def test_uppercase_and_mixed_case_toml_files_are_discovered_alongside_lowercase(tmp_path: Path) -> None:
+    write(tmp_path, "constare/a.toml", ONE.format(name="lower"))
+    write(tmp_path, "constare/UP.TOML", ONE.format(name="upper"))
+    write(tmp_path, "constare/Mixed.Toml", ONE.format(name="mixed"))
+    write(tmp_path, "constare/deep/NESTED.TOML", ONE.format(name="nested"))
+
+    assert {path.name for path in discover([], tmp_path)} == {"a.toml", "UP.TOML", "Mixed.Toml", "NESTED.TOML"}
+    expected = {
+        "constare/a.toml::lower",
+        "constare/UP.TOML::upper",
+        "constare/Mixed.Toml::mixed",
+        "constare/deep/NESTED.TOML::nested",
+    }
+    assert set(loaded([], tmp_path)) == expected
+    assert set(loaded([parse_target("constare", tmp_path)], tmp_path)) == expected
+
+
 def test_targets_select_files_directories_and_single_cases(tmp_path: Path) -> None:
     write(tmp_path, "constare/a.toml", ONE.format(name="a0") + ONE.format(name="a1"))
     write(tmp_path, "constare/deep/c.toml", ONE.format(name="c"))
