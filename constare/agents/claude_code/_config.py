@@ -142,6 +142,32 @@ def configured_mode(host: Host, replay: ReplaySettings) -> str:
     return "default"
 
 
+def coverage_sources(host: Host, case: Case) -> Iterator[tuple[str, str, Settings]]:
+    """Read only settings visible to this file, including replacements supplied by fixtures."""
+    replay = case.replay
+    for layer, path in _layer_settings(host, user_config_dir(host)):
+        fixture = _LAYER_FIXTURES[layer]
+        if fixture in replay.fixtures:
+            settings = _parse(replay.fixtures[fixture])
+            if settings is None:
+                raise ValueError(f"invalid settings fixture {fixture}")
+            yield layer.value, f"{case.file} (fixture {fixture})", settings
+        elif layer in replay.layers:
+            yield from _coverage_file(layer.value, path)
+    yield from _coverage_file("managed", MANAGED_SETTINGS)
+
+
+def _coverage_file(layer: str, path: Path) -> Iterator[tuple[str, str, Settings]]:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    settings = _load(path) if _check_regular(path) else None
+    if settings is None:
+        raise ValueError(f"cannot read {path} as a JSON object")
+    yield layer, str(path), settings
+
+
 def _hooks(settings: Settings) -> Iterator[tuple[str, Mapping[str, Any]]]:
     events = settings.get("hooks")
     for event, groups in events.items() if isinstance(events, dict) else ():

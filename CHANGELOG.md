@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added `--coverage` to list untested Claude Code rules and hooks, with an optional `--min-coverage` threshold.
 - Restricted `--jobs` to positive integers written with ASCII digits.
 
 ## 0.2.0 - 2026-12-27
