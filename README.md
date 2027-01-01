@@ -372,6 +372,10 @@ The self-check also defines which call kinds, modes, and `by` values are support
 
 In CI, only the committed `project` layer exists; `local` and `user` layers run empty and are noted in the report.
 
+## Offline HTML report
+
+Run `constare --format html > report.html` and open the file in a browser. The report groups cases by file and includes a checkbox to show only failures and unknowns. It works offline without scripts or external resources. Exit codes stay the same, so configure CI to upload the file even when a check fails. Review the report for private paths, commands and agent output before sharing it.
+
 ## JSON output
 
 `constare --format json` writes one JSON document to stdout and nothing else (matching `constare/report.schema.json`, `schema` 1). Exit codes are unchanged and echoed in `summary.exit_code`.
@@ -388,7 +392,7 @@ In CI, only the committed `project` layer exists; `local` and `user` layers run 
 | `--project DIR` | Repo to test (default: git root of cwd, else cwd). |
 | `--agent NAME` | Agent adapter id (only `claude-code`, default). |
 | `-j N`, `--jobs N` | Max parallel work units (default: CPU count, capped at 8). |
-| `--format human\|json` | Output format (default: `human`). |
+| `--format human\|json\|html` | Output format (default: `human`). |
 | `-q`, `--quiet` | In `human` format, print only failing/unknown cases and summary. |
 | `--keep` | Keep and print replay directories. Disables batching and self-check cache. |
 | `--uncontained` | Allow `effects` cases without namespace isolation. |

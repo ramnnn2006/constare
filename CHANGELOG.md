@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added `--format html` for a self-contained, filterable report on stdout.
 - Restricted `--jobs` to positive integers written with ASCII digits.
 
 ## 0.2.0 - 2026-12-27

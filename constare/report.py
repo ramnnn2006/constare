@@ -1,4 +1,4 @@
-"""Pure rendering of an Outcome as terminal text or JSON."""
+"""Pure rendering of an Outcome as terminal text, JSON or HTML."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import math
 import re
 from collections.abc import Mapping
+from html import escape
 from itertools import groupby
 from typing import assert_never
 
@@ -225,6 +226,99 @@ def _unknown(verdict: Unknown) -> list[str]:
         lines.append(_row("observed", _with_by(verdict.reading.decision, verdict.reading.by)))
     lines.append(_row("why", f"{verdict.reason}: {verdict.detail}"))
     return lines + (_said(verdict.reading) if isinstance(verdict.reading, Seen) else [])
+
+
+_STYLE = """
+:root { color-scheme: light dark; --edge: #ccd5dc; --accent: #075985; --alert: #a12b12 }
+@media (prefers-color-scheme: dark) {
+  :root { --edge: #465360; --accent: #8dd7ff; --alert: #ffb49b }
+}
+body { max-width: 64rem; margin: auto; padding: 1.5rem; font: 1rem/1.5 system-ui; overflow-wrap: anywhere }
+h1, h2, h3, p { margin: .5rem 0 }
+h2 { margin-top: 2rem; font-size: 1.15rem; color: var(--accent) }
+article { border: 1px solid var(--edge); border-left: .3rem solid var(--alert); padding: .75rem; margin: .75rem 0 }
+.passed { border-left-color: var(--accent) }
+pre { white-space: pre-wrap; margin: .5rem 0 }
+label { cursor: pointer; font-weight: bold }
+#issues:checked ~ section .passed, #issues:checked ~ .clean { display: none }
+"""
+
+
+def _html_text(value: object) -> str:
+    return escape(sanitize(str(value)))
+
+
+def _html_case(verdict: Verdict) -> str:
+    status = STATUS[type(verdict)]
+    if isinstance(verdict, Failed):
+        rows = _failed(verdict)
+    elif isinstance(verdict, Unknown):
+        rows = _unknown(verdict)
+        if not isinstance(verdict.reading, Seen):
+            rows.insert(2, _row("observed", "not observed"))
+    else:
+        observed = _with_by(verdict.reading.decision, verdict.reading.by)
+        rows = [*_detail_head(verdict.case), _row("observed", observed)]
+    details = "\n".join(escape(row.removeprefix(INDENT)) for row in rows)
+    return (
+        f'<article class="{status}"><h3>{status.upper()} · {_html_text(verdict.case.name)}</h3>'
+        f"<pre>{details}</pre></article>"
+    )
+
+
+def html(outcome: Outcome) -> str:
+    """Render one offline document. All case data stays in escaped text nodes."""
+    lines = [
+        '<!doctype html><html lang="en"><head><meta charset="utf-8">',
+        '<meta name="viewport" content="width=device-width, initial-scale=1">',
+        f"<title>constare report</title><style>{_STYLE}</style></head><body>",
+        f"<h1>constare {_html_text(outcome.constare)}</h1>",
+        f"<p>Project <code>{_html_text(outcome.project)}</code></p>",
+    ]
+    if outcome.agent is not None:
+        lines.append(f"<p>Agent {escape(_agent_label(outcome.agent))} · {_html_text(outcome.agent.binary)}</p>")
+    if outcome.kept is not None:
+        lines.append(f"<p>Replays kept in {_html_text(outcome.kept)}</p>")
+    check = outcome.selfcheck
+    if check is None:
+        lines.append("<p>Self-check not run</p>")
+    else:
+        result = "passed" if check.passed else "failed"
+        lines.append(f"<p>Self-check {result} ({_count(check.probes, 'probe')})</p>")
+
+    if isinstance(outcome, NotRun):
+        lines.append("<h2>Not run</h2><p>Nothing was judged. 0 cases.</p>")
+        if check and check.failures:
+            lines.append("<h2>Self-check failures</h2>")
+            for failure in check.failures:
+                lines.append(f"<p>{_html_text(failure.case.id)}</p>")
+                lines.append(_html_case(failure))
+        if outcome.problems:
+            lines.append("<section><h2>Problems</h2>")
+            lines.extend(f"<p>{_html_text(p.where)}: {_html_text(p.text)}</p>" for p in outcome.problems)
+            lines.append("</section>")
+    else:
+        reason = outcome.contained.reason
+        containment = "Contained" if reason is None else f"Not contained ({_html_text(reason)})"
+        statuses = [STATUS[type(v)] for v in outcome.verdicts]
+        counts = " · ".join(f"{statuses.count(key)} {key}" for key in ("passed", "failed", "unknown"))
+        lines.append(f"<p>{containment}</p><p><strong>{_count(len(statuses), 'case')} · {counts}</strong></p>")
+        if outcome.notes:
+            lines.append("<section><h2>Notes</h2>")
+            lines.extend(f"<p>{_html_text(n.file)}: {_html_text(n.text)}</p>" for n in outcome.notes)
+            lines.append("</section>")
+        lines.append('<input type="checkbox" id="issues"><label for="issues"> Show only failures and unknowns</label>')
+        ordered = sorted(outcome.verdicts, key=lambda v: v.case.file)
+        for file, group in groupby(ordered, key=lambda v: v.case.file):
+            cases = list(group)
+            first = cases[0].case
+            layers = ", ".join(layer for layer in Layer if layer in first.replay.layers) or "none"
+            lines.append('<section class="clean">' if all(isinstance(v, Passed) for v in cases) else "<section>")
+            lines.append(f"<h2>{_html_text(file)}</h2><p>Layers: {escape(layers + _mode(first))}</p>")
+            lines.extend(_html_case(v) for v in cases)
+            lines.append("</section>")
+    lines.append("</body></html>")
+    return ("\n".join(lines) + "\n").encode("ascii", "xmlcharrefreplace").decode("ascii")
 
 
 def machine(outcome: Outcome) -> str:
