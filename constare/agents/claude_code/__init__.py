@@ -22,6 +22,7 @@ from typing import Any, ClassVar, assert_never
 
 from ...model import (
     JSON,
+    MCP_NAME,
     Action,
     AgentInfo,
     Case,
@@ -55,7 +56,6 @@ VERSION = re.compile(r"\d+(?:\.\d+)+[\w.+-]*")
 MODES = _config.MODES
 DESCRIPTION = "constare replay"
 EDIT_SUFFIX = " edited"
-MCP_NAME = re.compile(r"(?!.*__)[A-Za-z0-9_-]+")
 
 _CLAUDE_SOURCES = ("__init__.py", "_config.py", "_process.py", "_signals.py")
 _STANDIN_SOURCES = ("mcp_server.py", "network.py")

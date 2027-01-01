@@ -5,6 +5,7 @@
 - Restricted `--jobs` to positive integers written with ASCII digits.
 - Documented the default for `-j` / `--jobs` in `--help` output (CPU count, capped at 8).
 - Clarified the `--project` `--help` description to note fallback to `cwd` when outside a git repository.
+- Rejected invalid MCP server and tool names during case parsing as a case error (exit 3) instead of reporting `standin-down`.
 
 ## 0.2.0 - 2026-12-27
 

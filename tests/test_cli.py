@@ -108,6 +108,21 @@ def test_an_invalid_case_file_exits_3_and_names_the_file_and_the_key(
     assert agent.replayed == []
 
 
+@pytest.mark.parametrize("mcp", ["my server.tool", "a__b.tool"])
+def test_an_invalid_mcp_name_exits_3_before_any_case_runs(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str], mcp: str
+) -> None:
+    write(project, "constare/bad.toml", one("bad mcp", f'mcp = "{mcp}"\nexpect = "deny"'))
+
+    code = main(["--agent", "scripted"])
+
+    out = capsys.readouterr().out
+    assert code == 3
+    assert 'constare/bad.toml: case 1 ("bad mcp")' in out
+    assert '"mcp" server and tool names must use only letters, digits, "_" and "-" without "__"' in out
+    assert agent.replayed == []
+
+
 @pytest.mark.parametrize(
     ("name", "hint"),
     [
