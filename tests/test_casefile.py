@@ -456,6 +456,15 @@ def test_uppercase_and_mixed_case_toml_files_are_discovered_alongside_lowercase(
     assert set(loaded([parse_target("constare", tmp_path)], tmp_path)) == expected
 
 
+def test_uppercase_and_mixed_case_toml_symlink_is_discovered(tmp_path: Path) -> None:
+    target = write(tmp_path, "outside/linked.txt", ONE.format(name="linked"))
+    (tmp_path / "constare").mkdir()
+    (tmp_path / "constare/ALIAS.TOML").symlink_to(target)
+
+    assert target.resolve() in discover([], tmp_path)
+    assert "outside/linked.txt::linked" in loaded([], tmp_path)
+
+
 def test_targets_select_files_directories_and_single_cases(tmp_path: Path) -> None:
     write(tmp_path, "constare/a.toml", ONE.format(name="a0") + ONE.format(name="a1"))
     write(tmp_path, "constare/deep/c.toml", ONE.format(name="c"))
