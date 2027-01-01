@@ -26,6 +26,14 @@ inputs:
     description: Python version used to run constare.
     required: false
     default: "3.12"
+  annotations:
+    description: Emit GitHub error and warning annotations for failed and unknown cases.
+    required: false
+    default: "true"
+  summary:
+    description: Write a Markdown summary of the run to the job summary.
+    required: false
+    default: "true"
 
 outputs:
   exit-code:
@@ -97,13 +105,45 @@ runs:
       env:
         CONSTARE_PROJECT: ${{ inputs.project }}
         CONSTARE_ARGS: ${{ inputs.args }}
+        CONSTARE_ANNOTATIONS: ${{ inputs.annotations }}
+        CONSTARE_SUMMARY: ${{ inputs.summary }}
       run: |
         set -uo pipefail
         extra=()
+        quiet=()
         if [ -n "$CONSTARE_ARGS" ]; then
           read -r -a extra <<<"$CONSTARE_ARGS"
+          for arg in "${extra[@]}"; do
+            if [ "$arg" = "-q" ] || [ "$arg" = "--quiet" ]; then
+              quiet=(--quiet)
+              break
+            fi
+          done
         fi
+        report="$(mktemp)"
+        trap 'rm -f "$report"' EXIT
         code=0
-        constare --project "$CONSTARE_PROJECT" "${extra[@]}" || code=$?
+        constare --project "$CONSTARE_PROJECT" "${extra[@]}" --format json >"$report" || code=$?
+        run_render() {
+          if [ -n "${GITHUB_ACTION_PATH:-}" ]; then
+            PYTHONSAFEPATH=1 PYTHONPATH="${GITHUB_ACTION_PATH}${PYTHONPATH:+:$PYTHONPATH}" python -m constare.github "${render_args[@]}"
+          else
+            python -m constare.github "${render_args[@]}"
+          fi
+        }
+        if [ -s "$report" ]; then
+          render_args=("$report" "${quiet[@]}")
+          if [ "$CONSTARE_ANNOTATIONS" = "true" ]; then
+            render_args+=(--annotations)
+          fi
+          if [ "$CONSTARE_SUMMARY" = "true" ] && [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+            render_args+=(--summary-file "$GITHUB_STEP_SUMMARY")
+          fi
+          if [ -n "${CONSTARE_LOG_FILE:-}" ]; then
+            run_render | tee "$CONSTARE_LOG_FILE" || echo "constare: warning: failed to render GitHub Action output" >&2
+          else
+            run_render || echo "constare: warning: failed to render GitHub Action output" >&2
+          fi
+        fi
         echo "exit-code=$code" >>"$GITHUB_OUTPUT"
         exit "$code"

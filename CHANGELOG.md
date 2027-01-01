@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Restricted `--jobs` to positive integers written with ASCII digits.
+- Added GitHub Actions `annotations` and `summary` inputs (both default `true`) that emit `::error`/`::warning` annotations and a Markdown job summary from a single `--format json` run.
 
 ## 0.2.0 - 2026-12-27
 
