@@ -11,7 +11,7 @@ import pytest
 
 from constare import replay
 from constare.agents import AGENTS
-from constare.cli import host_from_environment, main
+from constare.cli import _parser, host_from_environment, main
 
 from .scripted import SELFCHECK, Scripted
 from .support import write
@@ -181,13 +181,37 @@ def test_kept_replays_go_under_the_cache_directory_and_the_report_says_where(
 
 @pytest.mark.parametrize(
     "arguments",
-    [["--no-such-flag"], ["--jobs", "many"], ["--jobs", "0"], ["--jobs", "-5"], ["--project", "/no/such/directory"]],
+    [
+        ["--no-such-flag"],
+        ["--jobs", "many"],
+        ["--jobs", "0"],
+        ["--jobs", "-5"],
+        ["--jobs", "1_0"],
+        ["--jobs", "+2"],
+        ["--jobs", " 2"],
+        ["--jobs", "٣"],
+        ["--project", "/no/such/directory"],
+    ],
 )
 def test_a_usage_error_exits_3(
     project: Path, agent: Scripted, arguments: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main(["--agent", "scripted", *arguments]) == 3
     assert capsys.readouterr().out == ""
+    assert agent.replayed == []
+
+
+def test_jobs_accepts_positive_ascii_digits() -> None:
+    assert _parser().parse_args(["--jobs", "2"]).jobs == 2
+
+
+def test_jobs_error_does_not_repeat_flag_name(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["--agent", "scripted", "--jobs", "0"]) == 3
+    err = capsys.readouterr().err
+    assert "argument -j/--jobs: must be a positive integer" in err
+    assert ": --jobs " not in err
     assert agent.replayed == []
 
 
