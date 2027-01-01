@@ -3,7 +3,7 @@
 ## Unreleased
 
 - Restricted `--jobs` to positive integers written with ASCII digits.
-
+- Added `--list` to print the cases a run would select, without starting the agent.
 ## 0.2.0 - 2026-12-27
 
 - Removed the simulated `grok`, `codex`, and `antigravity` (`agy`) adapters and `constare.policy`; only `claude-code` ships now.

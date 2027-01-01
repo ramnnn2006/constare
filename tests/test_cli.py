@@ -474,3 +474,71 @@ def test_system_exit_after_judging_warns_report_not_printed(
     assert "boom" in captured.err
     assert "after judging" in captured.err
 
+
+
+def test_list_prints_each_selected_case_grouped_by_file(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str]
+) -> None:
+    allows = one("allows ls", 'shell = "ls"\nexpect = "allow"')
+    denies = one("denies touch", 'shell = "touch x"\nexpect = "deny"')
+    both = allows + denies
+    write(project, "constare/a.toml", both)
+    write(project, "constare/b.toml", one("asks", 'shell = "cat x"\nexpect = "ask"'))
+    assert main(["--agent", "scripted", "--list"]) == 0
+    out = capsys.readouterr().out
+    lines = [line for line in out.splitlines() if line.strip()]
+    assert lines[0] == "constare/a.toml"
+    assert lines[1].startswith("  constare/a.toml::allows ls")
+    assert lines[2].startswith("  constare/a.toml::denies touch")
+    assert lines[3] == "constare/b.toml"
+    assert lines[4].startswith("  constare/b.toml::asks")
+    assert agent.replayed == []
+
+
+def test_list_honours_a_file_case_selector(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str]
+) -> None:
+    allows = one("allows ls", 'shell = "ls"\nexpect = "allow"')
+    denies = one("denies touch", 'shell = "touch x"\nexpect = "deny"')
+    both = allows + denies
+    write(project, "constare/a.toml", both)
+    assert main(["--agent", "scripted", "--list", "constare/a.toml::denies touch"]) == 0
+    out = capsys.readouterr().out
+    assert "denies touch" in out
+    assert "allows ls" not in out
+    assert agent.replayed == []
+
+
+def test_list_reports_a_case_error_and_exits_3(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write(project, "constare/a.toml", '[[case]]\nname = "broken"\nshell = "ls"\nexpect = "nonsense"\n')
+    assert main(["--agent", "scripted", "--list"]) == 3
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert "constare/a.toml" in captured.err
+    assert agent.replayed == []
+
+
+def test_list_with_json_prints_the_documented_document(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str]
+) -> None:
+    import json as jsonlib
+
+    write(project, "constare/a.toml", one("allows ls", 'shell = "ls"\nexpect = "allow"'))
+    assert main(["--agent", "scripted", "--list", "--format", "json"]) == 0
+    document = jsonlib.loads(capsys.readouterr().out)
+    assert document["schema_version"] == 1
+    assert document["count"] == 1
+    assert document["files"][0]["file"] == "constare/a.toml"
+    assert document["files"][0]["cases"][0]["id"] == "constare/a.toml::allows ls"
+    assert document["files"][0]["cases"][0]["name"] == "allows ls"
+
+
+def test_list_does_not_look_for_the_agent_or_create_replay_directories(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write(project, "constare/a.toml", one("allows ls", 'shell = "ls"\nexpect = "allow"'))
+    assert main(["--agent", "not-a-real-agent", "--list"]) == 0
+    assert "allows ls" in capsys.readouterr().out
+    assert not (project / ".constare").exists()

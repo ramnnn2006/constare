@@ -391,6 +391,7 @@ In CI, only the committed `project` layer exists; `local` and `user` layers run 
 | `--format human\|json` | Output format (default: `human`). |
 | `-q`, `--quiet` | In `human` format, print only failing/unknown cases and summary. |
 | `--keep` | Keep and print replay directories. Disables batching and self-check cache. |
+| `--list` | Print the selected cases, grouped by file, and exit without running the agent. With `--format json` it prints `{"schema_version": 1, "count": N, "files": [{"file": ..., "cases": [{"id": ..., "name": ...}]}]}`. |
 | `--uncontained` | Allow `effects` cases without namespace isolation. |
 | `--no-cache` | Ignore cached self-check results. |
 

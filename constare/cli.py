@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 from collections.abc import Sequence
@@ -78,6 +79,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("-j", "--jobs", metavar="N", type=_positive_ascii_jobs, help="cases replayed in parallel")
     parser.add_argument("--keep", action="store_true", help="keep each replay directory and print where they are")
     parser.add_argument(
+        "--list",
+        dest="list_cases",
+        action="store_true",
+        help="print the selected cases and exit without running the agent",
+    )
+    parser.add_argument(
         "--uncontained",
         action="store_true",
         help="let cases with effects act on this machine when the namespace is not available",
@@ -129,6 +136,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"constare: {report.sanitize(str(error))}", file=sys.stderr)
             return 3
         targets = [parse_target(target, cwd) for target in args.targets]
+        if args.list_cases:
+            return _list(targets, host, args.format)
         host, enter = containment.arrange(host, args.agent, None if supplied else raw)
         outcome = replay.check(
             targets,
@@ -167,6 +176,37 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         print(f"constare: {msg}", file=sys.stderr)
         return 3
+
+
+def _list(targets: Sequence[object], host: Host, output: str) -> int:
+    """Print the selected cases, grouped by file, without running the agent."""
+    from . import replay, report
+    from .model import Problem
+
+    listed = replay.list_cases(targets, host)  # type: ignore[arg-type]
+    if isinstance(listed, list):
+        for problem in listed:
+            assert isinstance(problem, Problem)
+            print(f"constare: {report.sanitize(f'{problem.where}: {problem.text}')}", file=sys.stderr)
+        return 3
+    grouped: dict[str, list[dict[str, str]]] = {}
+    for case in listed:
+        grouped.setdefault(str(case.file), []).append(
+            {"id": str(case.id), "name": case.list_name or case.name}
+        )
+    if output == "json":
+        document = {
+            "schema_version": 1,
+            "count": len(listed),
+            "files": [{"file": file, "cases": cases} for file, cases in grouped.items()],
+        }
+        _write_stdout(json.dumps(document, indent=2, sort_keys=False) + "\n")
+        return 0
+    for file, entries in grouped.items():
+        _write_stdout(f"{file}\n")
+        for entry in entries:
+            _write_stdout(f"  {entry['id']}  {entry['name']}\n")
+    return 0
 
 
 def host_from_environment(project: Path | None, *, cwd: Path | None = None) -> Host:

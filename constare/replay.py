@@ -134,6 +134,17 @@ def check(
     )
 
 
+def list_cases(targets: Sequence[Target], host: Host) -> tuple[Case, ...] | list[Problem]:
+    """Load and validate the selected cases without looking for an agent or running anything."""
+    cases = casefile.load(targets, host.project)
+    if isinstance(cases, list):
+        return [Problem(f"{error.file}: {error.where}", error.message) for error in cases]
+    if not cases:
+        where = f"{casefile.CASES_DIR}/" if not targets else "the given targets"
+        return [Problem(str(host.project), f"no cases found in {where}")]
+    return cases
+
+
 def _by_file(cases: Sequence[Case]) -> dict[PurePosixPath, list[Case]]:
     grouped: dict[PurePosixPath, list[Case]] = {}
     for case in cases:
