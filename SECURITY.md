@@ -4,7 +4,7 @@
 
 | Version | Supported |
 | --- | --- |
-| 0.1.x | yes (best-effort alpha) |
+| 0.2.x | yes (best-effort alpha) |
 
 ## Reporting
 

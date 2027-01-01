@@ -5,6 +5,7 @@ from __future__ import annotations
 import http.client
 import json
 import os
+import shutil
 import socket
 import subprocess
 import time
@@ -296,7 +297,7 @@ def test_launch_process_non_positive_timeout_does_not_spawn(tmp_path: Path, ws: 
     assert _launch_process([str(script)], {"PATH": "/usr/bin:/bin"}, ws.project, timeout=-1) == TimedOut((), "")
     assert not canary.exists()
 
-
+@pytest.mark.skipif(shutil.which("setsid") is None, reason="needs the setsid command")
 def test_launch_process_preserves_output_and_reaps_when_kill_grace_expires(tmp_path: Path, ws: Workspace) -> None:
     script = binary(tmp_path, "#!/bin/sh\necho started\nsetsid sleep 30 &\nwait\n")
     started = time.monotonic()

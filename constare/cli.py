@@ -51,6 +51,18 @@ def _write_stdout(text: str) -> None:
         sys.stdout.write(text.encode(encoding, errors="replace").decode(encoding))
 
 
+def _positive_ascii_jobs(value: str) -> int:
+    if not value.isascii() or not value.isdecimal():
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    try:
+        jobs = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("must be a positive integer") from error
+    if jobs <= 0:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return jobs
+
+
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="constare",
@@ -63,7 +75,7 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "-q", "--quiet", action="store_true", help="only print failing and unknown cases and the summary (human format)"
     )
-    parser.add_argument("-j", "--jobs", metavar="N", type=int, help="cases replayed in parallel")
+    parser.add_argument("-j", "--jobs", metavar="N", type=_positive_ascii_jobs, help="cases replayed in parallel")
     parser.add_argument("--keep", action="store_true", help="keep each replay directory and print where they are")
     parser.add_argument(
         "--uncontained",
@@ -90,10 +102,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = _parser().parse_args(visible)
     except SystemExit as stopped:
         return 0 if stopped.code == 0 else 3
-
-    if args.jobs is not None and args.jobs <= 0:
-        print(f"constare: --jobs must be a positive integer, got {args.jobs}", file=sys.stderr)
-        return 3
 
     from . import containment, replay, report
     from .casefile import parse_target
