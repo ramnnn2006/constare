@@ -160,6 +160,22 @@ def _hook_commands(settings: Settings) -> list[str]:
     ]
 
 
+def _shape_problems(shown: str, settings: Settings) -> Iterator[str]:
+    """One text per rule list or hook table of the wrong type. A missing key is fine; null is not."""
+    permissions = settings.get("permissions", {})
+    if not isinstance(permissions, dict):
+        yield (f"{shown} sets permissions to something other than a JSON object, "
+               "so constare cannot tell which rules apply")
+    else:
+        for key in ("allow", "ask", "deny"):
+            rules = permissions.get(key, [])
+            if not isinstance(rules, list) or not all(isinstance(rule, str) for rule in rules):
+                yield (f"{shown} sets permissions.{key} to something other than a list of strings, "
+                       "so constare cannot tell which rules apply")
+    if not isinstance(settings.get("hooks", {}), dict):
+        yield f"{shown} sets hooks to something other than a JSON object, so constare cannot tell which hooks apply"
+
+
 def inspect(host: Host, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[list[Problem], list[Note]]:
     """Validate replay faithfulness for one `[replay]` table before launching the agent."""
     where = str(cases[0].file) if cases else "[replay]"
@@ -181,6 +197,8 @@ def inspect(host: Host, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[
         if settings is None:
             err(f"{shown} is not a JSON object, so constare cannot tell what a replay would load from it")
             return
+        for text in _shape_problems(shown, settings):
+            err(text)
         sources.append((shown, settings, is_host, check_dropped))
         if not replay.mode_from_config and (configured := _default_mode(settings)) is not None:
             default_modes[layer] = (shown, configured)
@@ -212,6 +230,8 @@ def inspect(host: Host, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[
         else:
             note(f"managed settings in {MANAGED_SETTINGS} also apply to the agent")
         if managed is not None:
+            for text in _shape_problems(str(MANAGED_SETTINGS), managed):
+                err(text)
             sources.append((str(MANAGED_SETTINGS), managed, False, False))
             if not replay.mode_from_config and (configured := _default_mode(managed)) is not None:
                 default_modes[None] = (str(MANAGED_SETTINGS), configured)

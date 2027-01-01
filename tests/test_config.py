@@ -342,6 +342,87 @@ def test_settings_that_are_not_a_json_object_stop_the_run(machine: Host, text: s
     assert ".claude/settings.json" in problems[0].text
 
 
+def inspected_from(
+    source: str, text: str, machine: Host, monkeypatch: pytest.MonkeyPatch
+) -> tuple[str, list[Problem], list[Note]]:
+    """Inspect `text` as the settings of one source; also return the name a problem gives that source."""
+    if source == "fixture":
+        fixture = f'[replay]\nlayers = []\n[fixtures]\n".claude/settings.json" = {literal(text)}\n'
+        return 'the fixture ".claude/settings.json"', *inspected(machine, fixture + ONE_CASE)
+    if source == "managed":
+        managed = write(machine.project.parent, "managed-settings.json", text)
+        monkeypatch.setattr(_config, "MANAGED_SETTINGS", managed)
+        return str(managed), *inspected(machine, "[replay]\nlayers = []\n" + ONE_CASE)
+    root, rel, shown = {
+        "project": (machine.project, ".claude/settings.json", ".claude/settings.json"),
+        "local": (machine.project, ".claude/settings.local.json", ".claude/settings.local.json"),
+        "user": (machine.home, ".claude/settings.json", "~/.claude/settings.json"),
+    }[source]
+    write(root, rel, text)
+    return shown, *inspected(machine, f'[replay]\nlayers = ["{source}"]\n' + ONE_CASE)
+
+
+SETTINGS_SOURCES = ["project", "local", "user", "fixture", "managed"]
+
+
+@pytest.mark.parametrize("source", SETTINGS_SOURCES)
+@pytest.mark.parametrize(
+    ("text", "key", "wanted"),
+    [
+        ('{"permissions": []}', "permissions", "a JSON object"),
+        ('{"permissions": null}', "permissions", "a JSON object"),
+        ('{"permissions": {"allow": [1, 2]}}', "permissions.allow", "a list of strings"),
+        ('{"permissions": {"ask": {"Read(a)": true}}}', "permissions.ask", "a list of strings"),
+        ('{"permissions": {"deny": "Read(a)"}}', "permissions.deny", "a list of strings"),
+        ('{"permissions": {"deny": ["Read(a)", null]}}', "permissions.deny", "a list of strings"),
+        ('{"permissions": {"allow": null}}', "permissions.allow", "a list of strings"),
+        ('{"hooks": []}', "hooks", "a JSON object"),
+        ('{"hooks": null}', "hooks", "a JSON object"),
+    ],
+)
+def test_settings_whose_permissions_or_hooks_have_the_wrong_type_stop_the_run(
+    machine: Host, monkeypatch: pytest.MonkeyPatch, source: str, text: str, key: str, wanted: str
+) -> None:
+    shown, problems, _ = inspected_from(source, text, machine, monkeypatch)
+
+    assert [problem.where for problem in problems] == ["constare/cases.toml"]
+    assert problems[0].text.startswith(f"{shown} sets {key} to something other than {wanted},")
+
+
+def test_every_key_with_the_wrong_type_is_reported(machine: Host) -> None:
+    write(machine.project, ".claude/settings.json", settings(permissions={"allow": "Read(a)", "deny": [1]}, hooks=[]))
+
+    problems, _ = inspected(machine)
+
+    assert [problem.text.split(" to ")[0] for problem in problems] == [
+        ".claude/settings.json sets permissions.allow",
+        ".claude/settings.json sets permissions.deny",
+        ".claude/settings.json sets hooks",
+    ]
+
+
+@pytest.mark.parametrize("source", SETTINGS_SOURCES)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{}",
+        '{"permissions": {}, "hooks": {}}',
+        '{"permissions": {"allow": [], "ask": [], "deny": []}}',
+        '{"permissions": {"allow": ["Read(a)"], "ask": ["Read(b)"], "deny": ["Read(c)", "Read(d)"]}}',
+        settings(hooks=hooks("exit 0")),
+    ],
+)
+def test_settings_whose_permissions_and_hooks_have_the_right_type_or_are_missing_are_fine(
+    machine: Host, monkeypatch: pytest.MonkeyPatch, source: str, text: str
+) -> None:
+    shown, problems, notes = inspected_from(source, text, machine, monkeypatch)
+
+    assert problems == []
+    assert [note.text for note in notes] == (
+        [f"managed settings in {shown} also apply to the agent"] if source == "managed" else []
+    )
+
+
 def test_a_layer_that_is_not_selected_is_not_read(machine: Host) -> None:
     write(machine.project, ".claude/settings.local.json", "{not json")
     write(machine.home, ".claude/settings.json", settings(hooks=hooks("is this safe?", kind="prompt")))

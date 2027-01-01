@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Settings files and fixtures whose `permissions` or `hooks` have the wrong type are now rejected with a problem that names the file and key.
+
 ## 0.2.0 - 2026-12-27
 
 - Removed the simulated `grok`, `codex`, and `antigravity` (`agy`) adapters and `constare.policy`; only `claude-code` ships now.
