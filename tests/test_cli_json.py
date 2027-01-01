@@ -152,3 +152,29 @@ def test_project_with_nul_byte_exits_3_with_sanitized_stderr_in_json_mode(
     assert "\x00" not in captured.err and r"\x00" in captured.err
     assert agent.replayed == []
 
+
+def test_quiet_with_json_prints_stderr_note_and_keeps_json_unchanged(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str]
+) -> None:
+    mixed_suite(project)
+
+    baseline_code = main(["--agent", "scripted", "--format", "json"])
+    baseline = capsys.readouterr()
+    assert baseline.err == ""
+    baseline_doc = json.loads(baseline.out)
+
+    code = main(["--agent", "scripted", "--format", "json", "--quiet"])
+    captured = capsys.readouterr()
+
+    assert code == baseline_code
+    err_lines = captured.err.splitlines()
+    assert len(err_lines) == 1
+    assert "--quiet" in err_lines[0] and "human" in err_lines[0]
+
+    doc = json.loads(captured.out)
+    assert doc["schema"] == baseline_doc["schema"]
+    assert doc["status"] == baseline_doc["status"]
+    assert doc["summary"] == baseline_doc["summary"]
+    assert [(c["id"], c["status"]) for c in doc["cases"]] == [
+        (c["id"], c["status"]) for c in baseline_doc["cases"]
+    ]

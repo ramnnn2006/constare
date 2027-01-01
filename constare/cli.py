@@ -143,6 +143,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         judged = isinstance(outcome, Report)
         if args.format == "json":
             _write_stdout(report.machine(outcome))
+            if args.quiet:
+                print("constare: --quiet only applies to human output", file=sys.stderr)
         else:
             color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
             _write_stdout(report.human(outcome, color=color, quiet=args.quiet))
