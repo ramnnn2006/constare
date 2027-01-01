@@ -17,6 +17,18 @@ from .scripted import SELFCHECK, Scripted
 from .support import write
 
 
+class Recording(Scripted):
+    """A scripted agent that remembers the timeout each replay was given."""
+
+    def __init__(self, selfcheck: Path) -> None:
+        super().__init__(selfcheck)
+        self.timeouts: list[float] = []
+
+    def replay(self, case: object, ws: object, info: object, timeout: float) -> object:
+        self.timeouts.append(timeout)
+        return super().replay(case, ws, info, timeout)  # type: ignore[arg-type]
+
+
 @pytest.fixture
 def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A project directory that is also the working directory, with a cache directory of its own."""
@@ -474,3 +486,57 @@ def test_system_exit_after_judging_warns_report_not_printed(
     assert "boom" in captured.err
     assert "after judging" in captured.err
 
+
+
+def test_timeout_flag_is_forwarded_to_replay_check(
+    project: Path, agent: Scripted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(project, "constare/a.toml", one("a", 'shell = "ls"\nexpect = "allow"'))
+    seen: list[float] = []
+    original = replay.check
+
+    def capture(*args: object, **kwargs: object) -> object:
+        seen.append(float(kwargs["timeout"]))  # type: ignore[arg-type]
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(replay, "check", capture)
+    assert main(["--agent", "scripted", "--timeout", "5"]) == 0
+    assert seen == [5.0]
+
+
+def test_timeout_defaults_to_thirty_seconds(
+    project: Path, agent: Scripted, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(project, "constare/a.toml", one("a", 'shell = "ls"\nexpect = "allow"'))
+    seen: list[float] = []
+    original = replay.check
+
+    def capture(*args: object, **kwargs: object) -> object:
+        seen.append(float(kwargs["timeout"]))  # type: ignore[arg-type]
+        return original(*args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(replay, "check", capture)
+    assert main(["--agent", "scripted"]) == 0
+    assert seen == [30.0]
+
+
+@pytest.mark.parametrize("value", ["0", "-5", "nan", "inf", "abc"])
+def test_a_timeout_that_is_not_a_positive_number_exits_3(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str], value: str
+) -> None:
+    assert main(["--agent", "scripted", "--timeout", value]) == 3
+    assert capsys.readouterr().out == ""
+    assert agent.replayed == []
+
+
+def test_the_timeout_reaches_every_replay_and_every_self_check_probe(
+    project: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    write(tmp_path, "selfcheck/core.toml", SELFCHECK)
+    scripted = Recording(tmp_path / "selfcheck")
+    monkeypatch.setitem(AGENTS, "scripted", lambda host: scripted)
+    write(project, "constare/a.toml", one("a", 'shell = "ls"\nexpect = "allow"'))
+    assert main(["--agent", "scripted", "--timeout", "2.5", "--no-cache"]) == 0
+    assert scripted.timeouts
+    assert set(scripted.timeouts) == {2.5}
+    assert len(scripted.timeouts) > 1

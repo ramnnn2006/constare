@@ -388,6 +388,7 @@ In CI, only the committed `project` layer exists; `local` and `user` layers run 
 | `--project DIR` | Repo to test (default: git root of cwd, else cwd). |
 | `--agent NAME` | Agent adapter id (only `claude-code`, default). |
 | `-j N`, `--jobs N` | Max parallel work units (default: CPU count, capped at 8). |
+| `--timeout SECONDS` | Limit each replay and each self-check probe to this many seconds (default: 30). Must be a positive number. |
 | `--format human\|json` | Output format (default: `human`). |
 | `-q`, `--quiet` | In `human` format, print only failing/unknown cases and summary. |
 | `--keep` | Keep and print replay directories. Disables batching and self-check cache. |

@@ -72,6 +72,7 @@ def check(
     enter: Callable[[Sequence[Case]], Problem | None] | None = None,
     batch: bool = True,
     cache: bool = True,
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> Outcome:
     """Load, plan, self-check, replay, and judge. Never raises for user error."""
     started = time.monotonic()
@@ -123,11 +124,11 @@ def check(
             return NotRun(__version__, None, host.project, (info,), None, kept)
         selfcheck = _run_selfcheck(
             adapter, info, runnable, host, runs, workers,
-            batch=use_batch, cache=use_cache, selfcheck_bytes=selfcheck_bytes,
+            batch=use_batch, cache=use_cache, selfcheck_bytes=selfcheck_bytes, timeout=timeout,
         )
         if not selfcheck.passed:
             return NotRun(__version__, info, host.project, (), selfcheck, kept)
-        verdicts = run(adapter, info, cases, host, runs, workers, batch=use_batch)
+        verdicts = run(adapter, info, cases, host, runs, workers, batch=use_batch, timeout=timeout)
     return Report(
         __version__, info, host.project, selfcheck, tuple(notes), tuple(verdicts),
         time.monotonic() - started, kept, host.contained,
@@ -578,7 +579,15 @@ def _judge_case(case: Case, reading: Reading, ws: workspace.Workspace, seconds: 
 
 
 def run(
-    agent: Agent, info: AgentInfo, cases: Sequence[Case], host: Host, runs: Runs, jobs: int, *, batch: bool = True
+    agent: Agent,
+    info: AgentInfo,
+    cases: Sequence[Case],
+    host: Host,
+    runs: Runs,
+    jobs: int,
+    *,
+    batch: bool = True,
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> list[Verdict]:
     """Replay cases in parallel (batching when supported) and return verdicts in input order."""
     _validate_jobs(jobs)
@@ -594,7 +603,7 @@ def run(
             ws = runs.new(case.name)
             agent.install(ws, case.replay.layers)
             workspace.furnish(ws, case, host)
-            reading = agent.replay(case, ws, info, DEFAULT_TIMEOUT)
+            reading = agent.replay(case, ws, info, timeout)
             return [(idx, _judge_case(case, reading, ws, time.monotonic() - started))]
         batch_cases = [case for _, case in items]
         settings = batch_cases[0].replay
@@ -602,7 +611,7 @@ def run(
         agent.install(ws, settings.layers)
         workspace.furnish_all(ws, batch_cases, host)
         readings: Sequence[Reading] = batch_agent.replay_batch(
-            ws, batch_cases, tuple(sorted(settings.layers)), settings.mode, info=info, timeout=DEFAULT_TIMEOUT
+            ws, batch_cases, tuple(sorted(settings.layers)), settings.mode, info=info, timeout=timeout
         )
         if len(readings) != len(batch_cases):
             raise RuntimeError(
@@ -781,6 +790,7 @@ def _write_cache_atomic(cache_path: Path, payload: str) -> None:
 def _run_selfcheck(
     agent: Agent, info: AgentInfo, probes: Sequence[Case], host: Host, runs: Runs, jobs: int,
     *, batch: bool, cache: bool, selfcheck_bytes: Sequence[tuple[str, bytes]] | None,
+    timeout: float = DEFAULT_TIMEOUT,
 ) -> SelfCheck:
     _validate_jobs(jobs)
     key = (
@@ -797,7 +807,7 @@ def _run_selfcheck(
             and cached.get("probes") == len(probes)
         ):
             return SelfCheck(len(probes), ())
-    verdicts = run(agent, info, probes, host, runs, jobs, batch=batch)
+    verdicts = run(agent, info, probes, host, runs, jobs, batch=batch, timeout=timeout)
     selfcheck = SelfCheck(len(probes), tuple(v for v in verdicts if not isinstance(v, Passed)))
     if cache_path is not None and selfcheck.passed:
         with suppress(OSError):

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import math
 import os
 import sys
 from collections.abc import Sequence
@@ -76,6 +77,12 @@ def _parser() -> argparse.ArgumentParser:
         "-q", "--quiet", action="store_true", help="only print failing and unknown cases and the summary (human format)"
     )
     parser.add_argument("-j", "--jobs", metavar="N", type=_positive_ascii_jobs, help="cases replayed in parallel")
+    parser.add_argument(
+        "--timeout",
+        metavar="SECONDS",
+        type=float,
+        help="limit each replay and each self-check probe to this many seconds (default: 30)",
+    )
     parser.add_argument("--keep", action="store_true", help="keep each replay directory and print where they are")
     parser.add_argument(
         "--uncontained",
@@ -102,6 +109,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         args = _parser().parse_args(visible)
     except SystemExit as stopped:
         return 0 if stopped.code == 0 else 3
+
+    if args.timeout is not None and not (math.isfinite(args.timeout) and args.timeout > 0):
+        print(f"constare: --timeout must be a positive number of seconds, got {args.timeout}", file=sys.stderr)
+        return 3
 
     from . import containment, replay, report
     from .casefile import parse_target
@@ -139,6 +150,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             allow_uncontained=args.uncontained,
             enter=enter,
             cache=not args.no_cache,
+            timeout=replay.DEFAULT_TIMEOUT if args.timeout is None else args.timeout,
         )
         judged = isinstance(outcome, Report)
         if args.format == "json":
