@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import importlib.resources
 import json
 import re
 from pathlib import Path
 
+import jsonschema
 import pytest
 
 from constare.agents import AGENTS
@@ -172,9 +174,14 @@ def test_quiet_with_json_prints_stderr_note_and_keeps_json_unchanged(
     assert "--quiet" in err_lines[0] and "human" in err_lines[0]
 
     doc = json.loads(captured.out)
+    schema_text = importlib.resources.files("constare").joinpath("report.schema.json").read_text(encoding="utf-8")
+    schema = json.loads(schema_text)
+    jsonschema.validate(doc, schema)
     assert doc["schema"] == baseline_doc["schema"]
     assert doc["status"] == baseline_doc["status"]
-    assert doc["summary"] == baseline_doc["summary"]
+    assert {k: v for k, v in doc["summary"].items() if k != "seconds"} == {
+        k: v for k, v in baseline_doc["summary"].items() if k != "seconds"
+    }
     assert [(c["id"], c["status"]) for c in doc["cases"]] == [
         (c["id"], c["status"]) for c in baseline_doc["cases"]
     ]

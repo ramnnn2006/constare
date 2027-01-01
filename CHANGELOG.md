@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Printed a one-line note on stderr when `--quiet` is used with `--format json`.
 - Restricted `--jobs` to positive integers written with ASCII digits.
 
 ## 0.2.0 - 2026-12-27
