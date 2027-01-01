@@ -763,6 +763,21 @@ def test_shadowed_default_mode_only_notes_winning_layer(machine: Host) -> None:
     assert notes == []
 
 
+def test_default_mode_manual_alias_matches_default_and_explicit_manual_mode_is_rejected(machine: Host) -> None:
+    write(machine.project, ".claude/settings.json", settings(permissions={"defaultMode": "manual"}))
+
+    assert inspected(machine, '[replay]\nmode = "default"\n' + ONE_CASE) == ([], [])
+
+    _, notes = inspected(machine, '[replay]\nmode = "plan"\n' + ONE_CASE)
+    assert len(notes) == 1
+    assert '"manual"' in notes[0].text and '"plan"' in notes[0].text
+
+    problems, notes = inspected(machine, '[replay]\nmode = "manual"\n' + ONE_CASE)
+    assert len(problems) == 1
+    assert '"manual"' in problems[0].text and '"default"' in problems[0].text
+    assert notes == []
+
+
 def test_named_paths_respects_boundaries_quotes_assignments_punctuation_and_shell_c(tmp_path: Path) -> None:
     cfg_dir = tmp_path / "cfg"
     machine = host(tmp_path, env={"XDG_CACHE_HOME": str(tmp_path / "cache"), "CLAUDE_CONFIG_DIR": f"{cfg_dir}/sub/.."})

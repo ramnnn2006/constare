@@ -12,7 +12,7 @@ import pytest
 
 from constare import check
 from constare.agents import AGENTS, capabilities
-from constare.agents.claude_code import ClaudeCode, in_expected_mode
+from constare.agents.claude_code import ClaudeCode, _config, in_expected_mode
 from constare.agents.claude_code._signals import RunFacts, read
 from constare.model import (
     AgentInfo,
@@ -81,6 +81,11 @@ def default_mode(word: str) -> str:
         ("bypassPermissions", "plan", "acceptEdits", ["project"], "plan"),
         ("bypassPermissions", "plan", "acceptEdits", [], "default"),
         (None, "dontAsk", None, ["project"], "dontAsk"),
+        (None, "default", None, ["project"], "default"),
+        (None, "manual", None, ["project"], "default"),
+        ("manual", None, None, ["user"], "default"),
+        ("plan", "manual", None, ["project", "user"], "default"),
+        ("plan", "acceptEdits", "manual", ["project", "local", "user"], "default"),
     ],
 )
 def test_the_configured_mode_is_the_default_mode_of_the_most_specific_settings_file_the_replay_loads(
@@ -100,6 +105,20 @@ def test_settings_a_case_file_brings_as_a_fixture_set_the_configured_mode(machin
     text = f"[replay]\nlayers = []\n[fixtures]\n\".claude/settings.json\" = '{default_mode('plan')}'\n{ONE}"
 
     assert ClaudeCode(machine).configured_mode(case(text).replay) == "plan"
+
+    manual_text = f"[replay]\nlayers = []\n[fixtures]\n\".claude/settings.json\" = '{default_mode('manual')}'\n{ONE}"
+    assert ClaudeCode(machine).configured_mode(case(manual_text).replay) == "default"
+
+
+def test_managed_settings_default_mode_manual_maps_to_default(
+    machine: Host, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    managed = tmp_path / "managed-settings.json"
+    managed.write_text(default_mode("manual"))
+    monkeypatch.setattr(_config, "MANAGED_SETTINGS", managed)
+    write(machine.project, ".claude/settings.json", default_mode("plan"))
+
+    assert ClaudeCode(machine).configured_mode(case(ONE).replay) == "default"
 
 
 def test_a_file_that_names_no_mode_is_checked_judged_and_reported_in_the_mode_its_configuration_asks_for(
