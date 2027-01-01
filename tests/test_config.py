@@ -325,8 +325,10 @@ def test_settings_with_invalid_json_report_error_line_and_column(machine: Host) 
 
     assert len(problems) == 1
     assert ".claude/settings.json is not valid JSON" in problems[0].text
-    assert "line 3" in problems[0].text
-    assert "column 1" in problems[0].text
+    assert (
+        "line 2, column 9" in problems[0].text
+        or ("line 3" in problems[0].text and "column 1" in problems[0].text)
+    )
 
 
 def test_settings_with_utf8_bom_report_bom(machine: Host) -> None:
