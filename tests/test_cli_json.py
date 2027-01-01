@@ -177,11 +177,8 @@ def test_quiet_with_json_prints_stderr_note_and_keeps_json_unchanged(
     schema_text = importlib.resources.files("constare").joinpath("report.schema.json").read_text(encoding="utf-8")
     schema = json.loads(schema_text)
     jsonschema.validate(doc, schema)
-    assert doc["schema"] == baseline_doc["schema"]
-    assert doc["status"] == baseline_doc["status"]
-    assert {k: v for k, v in doc["summary"].items() if k != "seconds"} == {
-        k: v for k, v in baseline_doc["summary"].items() if k != "seconds"
-    }
-    assert [(c["id"], c["status"]) for c in doc["cases"]] == [
-        (c["id"], c["status"]) for c in baseline_doc["cases"]
-    ]
+    for report_doc in (doc, baseline_doc):
+        report_doc["summary"].pop("seconds")
+        for case in report_doc["cases"]:
+            case.pop("seconds")
+    assert doc == baseline_doc
