@@ -89,20 +89,32 @@ def _is_under(path: str, base: str) -> bool:
     return path == base or _strictly_under(path, base)
 
 
-def _parse(text: str) -> Settings | None:
+def _parse_with_reason(text: str) -> tuple[Settings | None, str | None]:
+    if text.startswith("\ufeff"):
+        return None, "starts with a UTF-8 BOM"
     try:
         settings = json.loads(text)
-    except ValueError:
-        return None
-    return settings if isinstance(settings, dict) else None
+    except json.JSONDecodeError as exc:
+        return None, f"is not valid JSON ({exc.msg} at line {exc.lineno}, column {exc.colno})"
+    if not isinstance(settings, dict):
+        return None, "is not a JSON object"
+    return settings, None
+
+
+def _load_with_reason(path: Path) -> tuple[Settings | None, str | None]:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return None, "is not a JSON object"
+    return _parse_with_reason(text)
+
+
+def _parse(text: str) -> Settings | None:
+    return _parse_with_reason(text)[0]
 
 
 def _load(path: Path) -> Settings | None:
-    try:
-        return _parse(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError):
-        return None
-
+    return _load_with_reason(path)[0]
 
 def _check_regular(path: Path) -> bool | None:
     """None if absent, False if not regular (including dangling symlinks), True if regular."""
@@ -176,10 +188,16 @@ def inspect(host: Host, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[
         notes.append(Note(where, text))
 
     def add_source(
-        shown: str, settings: Settings | None, is_host: bool, check_dropped: bool, layer: Layer | None
+        shown: str,
+        settings: Settings | None,
+        reason: str | None,
+        is_host: bool,
+        check_dropped: bool,
+        layer: Layer | None,
     ) -> None:
         if settings is None:
-            err(f"{shown} is not a JSON object, so constare cannot tell what a replay would load from it")
+            why = reason or "is not a JSON object"
+            err(f"{shown} {why}, so constare cannot tell what a replay would load from it")
             return
         sources.append((shown, settings, is_host, check_dropped))
         if not replay.mode_from_config and (configured := _default_mode(settings)) is not None:
@@ -194,10 +212,12 @@ def inspect(host: Host, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[
         elif not state:
             err(f"{shown} is not a regular file, so it cannot be copied into the replay")
         else:
-            add_source(shown, _load(path), True, True, layer)
+            settings, reason = _load_with_reason(path)
+            add_source(shown, settings, reason, True, True, layer)
     for layer, fixture in _LAYER_FIXTURES.items():
         if fixture in replay.fixtures:
-            add_source(f'the fixture "{fixture}"', _parse(replay.fixtures[fixture]), False, True, layer)
+            settings, reason = _parse_with_reason(replay.fixtures[fixture])
+            add_source(f'the fixture "{fixture}"', settings, reason, False, True, layer)
 
     managed_state = _check_regular(MANAGED_SETTINGS)
     conn_or = " or ".join(CONNECTION_KEYS)

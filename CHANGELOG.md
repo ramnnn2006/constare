@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Restricted `--jobs` to positive integers written with ASCII digits.
+- Report JSON parse errors (with line and column) and UTF-8 BOMs specifically instead of calling them "not a JSON object".
 
 ## 0.2.0 - 2026-12-27
 
