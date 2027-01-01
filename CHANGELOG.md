@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Restricted `--jobs` to positive integers written with ASCII digits.
+- Rejected leading or trailing whitespace in case names so selectors match the names as written.
 
 ## 0.2.0 - 2026-12-27
 
