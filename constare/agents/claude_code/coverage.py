@@ -13,6 +13,7 @@ from urllib.parse import urlsplit
 from ... import casefile
 from ...model import Action, Case, Edit, Fetch, Host, McpCall, Mechanism, Read, Root, Shell, Write
 from ...report import sanitize
+from ...workspace import COMMAND_PLACEHOLDER
 from . import _config
 
 
@@ -43,7 +44,9 @@ def matches(rule: str, action: Action) -> bool:
     if isinstance(action, Shell):
         wildcard = spec.endswith((":*", " *"))
         prefix = spec[:-2] if wildcard else spec
-        if not prefix or re.search(r"[&|;<>$`\n\r{}*?\[\]\\()]", action.command + prefix):
+        # Mask replay paths only for syntax validation. Their actual values are unknown.
+        command = COMMAND_PLACEHOLDER.sub("path", action.command)
+        if not prefix or re.search(r"[&|;<>$`\n\r{}*?\[\]\\()]", command + prefix):
             return False
         if not wildcard:
             return action.command == spec

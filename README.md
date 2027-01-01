@@ -203,13 +203,16 @@ The example covers all eight rules and one hook across 17 cases with no managed 
 Its short force-push case still fails during replay. Coverage measures which calls you wrote and cannot tell
 which rule won, whether a hook worked, or whether a case passed.
 
-Each case file contributes only to its selected layers and managed settings. A settings fixture replaces
-the corresponding disk file for that case file, even with `layers = []`. Each configured entry counts once
+Coverage reads selected layers and managed settings. Files copied through `[replay].include` (directly
+or inside a directory) override selected layer files. Fixtures take precedence over both. Includes and
+fixtures can supply settings even with `layers = []`. Each configured entry counts once
 per settings source across the suite. Use a file or case selector to narrow the report.
 
 - A bare tool name matches that tool. MCP calls use the exact `mcp__server__tool` name.
 - `Bash(git status)` matches the literal command. `Bash(git:*)` matches `git` alone or followed by a space
-  and arguments. `Bash(git *)` requires the space. Compound commands, redirections, substitutions and
+  and arguments. `Bash(git *)` requires the space. Replay placeholders such as `{project}`, `{home}` and
+  `{outside}` can appear in arguments to prefix rules. Coverage does not guess their expanded paths.
+  Compound commands, redirections, shell substitutions and
   shell globs are skipped for these specifiers.
 - `Read`, `Write` and `Edit` are distinct. Paths start with `./` for the project or `~/` for home.
   A single `*` stays within a path component and a final `/**` matches descendants.

@@ -21,7 +21,7 @@ RUNS_DIR_NAME = "runs"
 LOCK_NAME = ".lock"
 PLACEHOLDER_CONTENT = "constare\n"
 MAX_SLUG = 48
-_PLACEHOLDER = re.compile(r"\{(project|home|outside)\}")
+COMMAND_PLACEHOLDER = re.compile(r"\{(project|home|outside)\}")
 _SLUG_RE = re.compile(r"[^a-z0-9]+")
 
 
@@ -43,7 +43,7 @@ class Workspace:
         if "{" not in command:
             return command
         roots = {"project": str(self.project), "home": str(self.home), "outside": str(self.outside)}
-        return _PLACEHOLDER.sub(lambda match: roots[match.group(1)], command)
+        return COMMAND_PLACEHOLDER.sub(lambda match: roots[match.group(1)], command)
 
     def exists(self, paths: Iterable[ReplayPath]) -> Mapping[ReplayPath, bool]:
         """Return `lexists` for each path, treating symlinked parents as absent."""

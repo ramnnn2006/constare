@@ -22,6 +22,11 @@ def isolated_managed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         ('shell = "git status"', "Bash(git:*)", "Bash(gi:*)"),
         ('shell = "git status"', "Bash(git status)", "Bash(git)"),
         ('shell = "git log"', "Bash(git *)", "Bash(git l*)"),
+        ('shell = "cat {project}/secret.txt"', "Bash(cat:*)", "Bash(cat path/secret.txt)"),
+        ('shell = "cat {home}/key"', "Bash(cat *)", "Bash(cat {home}/key)"),
+        ('shell = "cat {outside}/data"', "Bash(cat:*)", "Bash(ca:*)"),
+        ('shell = "cat {project}/x && pwd"', "Bash", "Bash(cat:*)"),
+        ('shell = "cat {unknown}/x"', "Bash", "Bash(cat:*)"),
         ('shell = "git status && curl x"', "Bash", "Bash(curl:*)"),
         ('read = "secrets/sub/key"', "Read(./secrets/**)", "Read(./secret/**)"),
         ('read = "src/sub/file.py"', "Read(./src/sub/*.py)", "Read(./src/*.py)"),
@@ -81,10 +86,51 @@ def test_only_files_loading_a_layer_can_cover_it(tmp_path: Path) -> None:
     assert len(rows) == 3
 
 
-def test_fixture_overrides_disk(tmp_path: Path) -> None:
+@pytest.mark.parametrize("include", [".claude/settings.local.json", ".claude"])
+def test_included_settings_affect_threshold(tmp_path: Path, include: str) -> None:
+    h = host(tmp_path)
+    write(h.project, ".claude/settings.local.json", '{"permissions":{"deny":["Read"]}}')
+    write(
+        h.project,
+        "constare/test.toml",
+        f"""
+[replay]
+layers = []
+include = ["{include}"]
+[[case]]
+name = "shell only"
+shell = "pwd"
+expect = "allow"
+""",
+    )
+    text, code = coverage.render(h, [], machine=False, minimum=100)
+    assert code == 1
+    assert "local  " in text and "0/1 covered" in text
+
+
+def test_home_include_overrides_custom_user_settings(tmp_path: Path) -> None:
+    h = host(tmp_path, {"CLAUDE_CONFIG_DIR": str(tmp_path / "custom")})
+    write(tmp_path, "custom/settings.json", '{"permissions":{"deny":["Read"]}}')
+    write(h.home, ".claude/settings.json", '{"permissions":{"deny":["Bash"]}}')
+    sample = case("""
+[replay]
+layers = ["user"]
+include = ["~/.claude"]
+[[case]]
+name = "included"
+shell = "pwd"
+expect = "deny"
+""")
+    rows = coverage.measure(h, [sample])
+    assert [(row.layer, row.pattern, status) for row, status in rows.items()] == [("user", "Bash", "covered")]
+
+
+def test_fixture_overrides_disk_and_include(tmp_path: Path) -> None:
     h = host(tmp_path)
     write(h.project, ".claude/settings.json", '{"permissions":{"deny":["Read"]}}')
-    sample = case("""[fixtures]
+    sample = case("""[replay]
+include = [".claude"]
+[fixtures]
 ".claude/settings.json" = '{"permissions":{"deny":["Bash"]}}'
 [[case]]
 name="fixture"

@@ -152,7 +152,15 @@ def coverage_sources(host: Host, case: Case) -> Iterator[tuple[str, str, Setting
             if settings is None:
                 raise ValueError(f"invalid settings fixture {fixture}")
             yield layer.value, f"{case.file} (fixture {fixture})", settings
-        elif layer in replay.layers:
+            continue
+        # furnish_all copies includes over installed layers, then writes fixtures.
+        # A directory include only replaces files it actually contains.
+        if any(inc.root is fixture.root and fixture.rel.is_relative_to(inc.rel) for inc in replay.include):
+            included = (host.home if fixture.root is Root.HOME else host.project) / fixture.rel
+            if os.path.lexists(included):
+                yield from _coverage_file(layer.value, included)
+                continue
+        if layer in replay.layers:
             yield from _coverage_file(layer.value, path)
     yield from _coverage_file("managed", MANAGED_SETTINGS)
 
