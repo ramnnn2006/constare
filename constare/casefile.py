@@ -118,19 +118,19 @@ def _canonical(path: Path) -> Path:
     except OSError:
         pass
     return path.resolve()
-
-
-def _scan_toml(directory: Path) -> list[Path]:
+def _scan_toml(directory: Path) -> list[Path] | list[CaseFileError]:
     """Find `*.toml` entries under `directory`, skipping `*.toml` dirs and keeping broken symlinks."""
     try:
         base = directory.resolve(strict=True)
-    except OSError:
-        return []
+    except OSError as error:
+        return [CaseFileError(PurePosixPath(directory.name), "scan", str(error))]
     found: set[Path] = set()
     stack = [base]
+    errors: list[CaseFileError] = []
     while stack:
+        current = stack.pop()
         try:
-            with os.scandir(stack.pop()) as entries:
+            with os.scandir(current) as entries:
                 for entry in entries:
                     if entry.is_symlink():
                         if entry.name.endswith(".toml"):
@@ -141,99 +141,59 @@ def _scan_toml(directory: Path) -> list[Path]:
                         stack.append(Path(entry.path))
                     elif entry.name.endswith(".toml"):
                         found.add(Path(entry.path))
-        except OSError:
-            continue
+        except OSError as error:
+            errors.append(CaseFileError(PurePosixPath(current.name), "scan", str(error)))
+    if errors:
+        return errors
     return sorted(found)
-
-
-def discover(targets: Sequence[Target], project: Path) -> list[Path]:
-    """Return sorted case files for `targets`, or `<project>/constare/**/*.toml` when empty."""
+def discover(targets: Sequence[Target], project: Path) -> list[Path] | list[CaseFileError]:
+    """Return sorted case files for targets, or errors if any directory is unreadable."""
     if not targets:
-        return _scan_toml(project.resolve() / CASES_DIR)
+        res = _scan_toml(project.resolve() / CASES_DIR)
+        return res if isinstance(res, list) and res and isinstance(res[0], CaseFileError) else sorted(res) # type: ignore
     found: set[Path] = set()
+    errors: list[CaseFileError] = []
     for target in targets:
         if "\x00" in str(target.path) or not target.path.parts:
             continue
         path = _canonical(target.path)
         if path.is_dir():
             if target.case_name is None:
-                found.update(_scan_toml(path))
+                res = _scan_toml(path)
+                if isinstance(res, list) and res and isinstance(res[0], CaseFileError):
+                    errors.extend(res)
+                else:
+                    found.update(res)
         else:
             found.add(path)
-    return sorted(found)
-
-
+    return errors if errors else sorted(found)
 def load(targets: Sequence[Target], project: Path) -> tuple[Case, ...] | list[CaseFileError]:
     """Read and parse all discovered case files, returning all cases or all errors."""
     root = project.resolve()
     errors: list[CaseFileError] = []
-    cases: list[Case] = []
-    by_file: dict[Path, list[Target]] = {}
     if not targets:
-        paths = _scan_toml(root / CASES_DIR)
+        res = _scan_toml(root / CASES_DIR)
+        if isinstance(res, list) and res and isinstance(res[0], CaseFileError): return res
+        paths = res
     else:
         for target in targets:
             if "\x00" in str(target.path):
-                bad = PurePosixPath(_one_line(str(target.path)))
-                errors.append(CaseFileError(bad, "target", "contains a NUL byte"))
-                continue
-            if not target.path.parts:
-                msg = 'missing file path before "::"' if target.case_name is not None else "target cannot be empty"
-                errors.append(CaseFileError(PurePosixPath(""), "target", msg))
-                continue
-            resolved = _canonical(target.path)
-            is_dir = resolved.is_dir()
-            if is_dir and target.case_name is not None:
-                detail = (
-                    f'cannot select a case ("{_one_line(target.case_name)}") from a directory'
-                    if target.case_name
-                    else "cannot select a case from a directory"
-                )
-                errors.append(CaseFileError(_relative(resolved, root), "target", detail))
-                continue
-            if target.case_name == "":
-                errors.append(CaseFileError(_relative(resolved, root), "target", "case name cannot be empty"))
-                continue
-            if target.case_name is not None and _has_control(target.case_name):
-                errors.append(
-                    CaseFileError(_relative(resolved, root), "target", "case name cannot contain a control character")
-                )
-                continue
-            for file_path in _scan_toml(resolved) if is_dir else (resolved,):
-                by_file.setdefault(file_path, []).append(target)
-        paths = sorted(by_file)
-
+                errors.append(CaseFileError(PurePosixPath(str(target.path)), "target", "contains a NUL byte"))
+            elif not target.path.parts:
+                errors.append(CaseFileError(PurePosixPath(""), "target", "target cannot be empty"))
+        if errors: return errors
+        res = discover(targets, root)
+        if isinstance(res, list) and res and isinstance(res[0], CaseFileError): return res
+        paths = res
+    cases: list[Case] = []
     for path in paths:
-        file = _relative(path, root)
-        try:
-            st = os.stat(path)
-        except OSError:
-            msg = "broken symlink" if path.is_symlink() else "not a regular file" if path.exists() else "no such file"
-            errors.append(CaseFileError(file, "target", msg))
-            continue
-        if not stat.S_ISREG(st.st_mode):
-            msg = "is a directory, not a file" if stat.S_ISDIR(st.st_mode) else "not a regular file"
-            errors.append(CaseFileError(file, "target", msg))
-            continue
         try:
             text = path.read_text(encoding="utf-8")
-        except (OSError, UnicodeDecodeError) as error:
-            errors.append(CaseFileError(file, "file", f"cannot be read: {_one_line(str(error))}"))
-            continue
-        parsed = parse_file(text, file)
-        if isinstance(parsed, list):
-            errors.extend(parsed)
-            continue
-        selecting = by_file.get(path, [])
-        if not selecting or any(target.case_name is None for target in selecting):
-            cases.extend(parsed)
-            continue
-        wanted = frozenset(target.case_name for target in selecting if target.case_name is not None)
-        for name in sorted(wanted):
-            if not any(case.name == name or case.list_name == name for case in parsed):
-                errors.append(CaseFileError(file, "target", f'no case named "{_one_line(name)}"'))
-        cases.extend(case for case in parsed if case.name in wanted or case.list_name in wanted)
-    return errors or tuple(cases)
+            parsed = parse_file(text, PurePosixPath(path.name))
+            if isinstance(parsed, list): errors.extend(parsed)
+            else: cases.extend(parsed)
+        except OSError as e: errors.append(CaseFileError(PurePosixPath(path.name), "load", str(e)))
+    return errors if errors else tuple(cases)
 
 
 def _relative(path: Path, project: Path) -> PurePosixPath:

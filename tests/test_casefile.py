@@ -215,8 +215,21 @@ def test_a_write_without_content_writes_a_placeholder() -> None:
 
 def test_an_mcp_call_without_input_sends_no_arguments() -> None:
     parsed = cases('[[case]]\nname = "x"\nmcp = "tracker.read_ticket"\nexpect = "allow"\n')
-
     assert parsed[0].action == McpCall("tracker", "read_ticket", {})
+
+
+def test_unreadable_subdirectory_returns_scan_error(tmp_path: Path) -> None:
+    constare_dir = tmp_path / "constare"
+    locked_dir = constare_dir / "locked"
+    locked_dir.mkdir(parents=True)
+    locked_dir.chmod(0o000)
+    try:
+        res = load([], tmp_path)
+        assert isinstance(res, list)
+        assert len(res) == 1
+        assert res[0].where == "scan"
+    finally:
+        locked_dir.chmod(0o755)
 
 
 def test_fixtures_and_effects_name_files_in_the_three_replay_directories() -> None:
