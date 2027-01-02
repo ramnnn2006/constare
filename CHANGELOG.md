@@ -5,6 +5,7 @@
 - Restricted `--jobs` to positive integers written with ASCII digits.
 - Documented the default for `-j` / `--jobs` in `--help` output (CPU count, capped at 8).
 - Clarified the `--project` `--help` description to note fallback to `cwd` when outside a git repository.
+- Case files inside a symlinked directory under `constare/` are now scanned, symlink loops terminate, and a dangling directory symlink is reported as a broken symlink.
 
 ## 0.2.0 - 2026-12-27
 

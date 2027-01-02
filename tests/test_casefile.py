@@ -782,3 +782,20 @@ def test_effects_suggests_close_key_and_deduplicates_both() -> None:
     msg = next(e.message for e in both if "both name" in e.message)
     assert msg == '"present" and "absent" both name a'
 
+
+def test_symlinked_case_directory_is_scanned_without_following_loops(tmp_path: Path) -> None:
+    write(tmp_path, "constare/base.toml", ONE.format(name="base"))
+    write(tmp_path, "cases/l.toml", ONE.format(name="linked dir case"))
+    (tmp_path / "constare" / "linked").symlink_to(tmp_path / "cases", target_is_directory=True)
+    # A loop back to the cases directory must not hang or duplicate the file.
+    (tmp_path / "cases" / "loop").symlink_to(tmp_path / "constare", target_is_directory=True)
+
+    found = discover([], tmp_path)
+    assert (tmp_path / "cases" / "l.toml").resolve() in found
+    assert loaded([], tmp_path).count("cases/l.toml::linked dir case") == 1
+
+    dangling = tmp_path / "constare" / "missing"
+    dangling.symlink_to(tmp_path / "no-such-dir", target_is_directory=True)
+    result = load([], tmp_path)
+    assert isinstance(result, list)
+    assert any("broken symlink" in e.message for e in result)

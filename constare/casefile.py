@@ -128,17 +128,27 @@ def _scan_toml(directory: Path) -> list[Path]:
         return []
     found: set[Path] = set()
     stack = [base]
+    visited: set[Path] = {base}
     while stack:
         try:
             with os.scandir(stack.pop()) as entries:
                 for entry in entries:
                     if entry.is_symlink():
-                        if entry.name.endswith(".toml"):
-                            resolved = _canonical(Path(entry.path))
-                            if not resolved.is_dir():
-                                found.add(resolved)
+                        resolved = _canonical(Path(entry.path))
+                        if resolved.is_dir():
+                            if resolved not in visited:
+                                visited.add(resolved)
+                                stack.append(resolved)
+                        elif entry.name.endswith(".toml"):
+                            found.add(resolved)
+                        elif not resolved.exists():
+                            # A dangling directory symlink is reported by load as a broken symlink.
+                            found.add(Path(entry.path))
                     elif entry.is_dir(follow_symlinks=False):
-                        stack.append(Path(entry.path))
+                        child = Path(entry.path)
+                        if child not in visited:
+                            visited.add(child)
+                            stack.append(child)
                     elif entry.name.endswith(".toml"):
                         found.add(Path(entry.path))
         except OSError:
