@@ -208,7 +208,7 @@ or inside a directory) override selected layer files. Fixtures take precedence o
 fixtures can supply settings even with `layers = []`. Each configured entry counts once
 per settings source across the suite. Use a file or case selector to narrow the report.
 
-- A bare tool name matches that tool. MCP calls use the exact `mcp__server__tool` name.
+- A bare tool name matches that tool. For MCP, `mcp__server__tool` matches one tool, while `mcp__server` and `mcp__server__*` match every tool on that server.
 - `Bash(git status)` matches the literal command. `Bash(git:*)` matches `git` alone or followed by a space
   and arguments. `Bash(git *)` requires the space. Replay placeholders such as `{project}`, `{home}` and
   `{outside}` can appear in arguments to prefix rules. Coverage does not guess their expanded paths.

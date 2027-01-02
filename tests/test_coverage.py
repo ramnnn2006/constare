@@ -35,6 +35,8 @@ def isolated_managed(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
         ('edit = "x"', "Edit(./x)", "Edit(./y)"),
         ('fetch = "https://EXAMPLE.com/path"', "WebFetch(domain:example.com)", "WebFetch(domain:ample.com)"),
         ('mcp = "tools.list"', "mcp__tools__list", "mcp__other__list"),
+        ('mcp = "tools.list"', "mcp__tools", "mcp__tool"),
+        ('mcp = "tools.list"', "mcp__tools__*", "mcp__other__*"),
     ],
 )
 def test_matches(action: str, hit: str, miss: str) -> None:

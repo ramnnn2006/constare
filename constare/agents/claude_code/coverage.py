@@ -38,6 +38,9 @@ def matches(rule: str, action: Action) -> bool:
     name = tool(action)
     if rule == name:
         return True
+    if isinstance(action, McpCall):
+        server = f"mcp__{action.server}"
+        return rule in (server, f"{server}__*")
     if not rule.startswith(name + "(") or not rule.endswith(")"):
         return False
     spec = rule[len(name) + 1 : -1]
