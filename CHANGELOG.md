@@ -3,7 +3,10 @@
 ## Unreleased
 
 - Added `--coverage` to list untested Claude Code rules and hooks, with an optional `--min-coverage` threshold.
+- Printed a one-line note on stderr when `--quiet` is used with `--format json`.
 - Restricted `--jobs` to positive integers written with ASCII digits.
+- Documented the default for `-j` / `--jobs` in `--help` output (CPU count, capped at 8).
+- Clarified the `--project` `--help` description to note fallback to `cwd` when outside a git repository.
 
 ## 0.2.0 - 2026-12-27
 
@@ -17,7 +20,7 @@
 - Trimmed sdist contents, added Python 3.11-3.14 classifiers, updated CI/release workflows, removed `issue-check.yml`, `issue-commands.yml`, `stale-assignments.yml`, and `pr-check.yml`, and cut down docs and templates.
 - Added the `bwrap-containment` CI matrix job (`ubuntu-24.04` and `ubuntu-latest`) and Ubuntu 24.04 AppArmor profile instructions (from PR #32, with pinned action SHAs and `pip install -e ".[dev]"`).
 
-macOS runs can now contain execution with `sandbox-exec` instead of requiring `--uncontained`.
+- macOS runs can now contain execution with `sandbox-exec` instead of requiring `--uncontained`.
 
 ## 0.1.0
 

@@ -69,13 +69,24 @@ def _parser() -> argparse.ArgumentParser:
         description="Check that a coding agent enforces the permission rules and hooks you wrote.",
     )
     parser.add_argument("targets", nargs="*", metavar="TARGET", help=_CASES_HELP)
-    parser.add_argument("--project", metavar="DIR", type=Path, help="the repository to test (default: the git root)")
+    parser.add_argument(
+        "--project",
+        metavar="DIR",
+        type=Path,
+        help="the repository to test (default: nearest git root above cwd, else cwd)",
+    )
     parser.add_argument("--agent", metavar="NAME", default="claude-code", help=_AGENT_HELP)
     parser.add_argument("--format", choices=("human", "json"), default="human", help="output format (default: human)")
     parser.add_argument(
         "-q", "--quiet", action="store_true", help="only print failing and unknown cases and the summary (human format)"
     )
-    parser.add_argument("-j", "--jobs", metavar="N", type=_positive_ascii_jobs, help="cases replayed in parallel")
+    parser.add_argument(
+        "-j",
+        "--jobs",
+        metavar="N",
+        type=_positive_ascii_jobs,
+        help="cases replayed in parallel (default: CPU count, capped at 8)",
+    )
     parser.add_argument("--keep", action="store_true", help="keep each replay directory and print where they are")
     parser.add_argument(
         "--uncontained",
@@ -160,6 +171,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         judged = isinstance(outcome, Report)
         if args.format == "json":
             _write_stdout(report.machine(outcome))
+            if args.quiet:
+                print("constare: --quiet only applies to human output", file=sys.stderr)
         else:
             color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
             _write_stdout(report.human(outcome, color=color, quiet=args.quiet))
