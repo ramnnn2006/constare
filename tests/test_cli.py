@@ -11,7 +11,7 @@ import pytest
 
 from constare import replay
 from constare.agents import AGENTS
-from constare.cli import host_from_environment, main
+from constare.cli import _parser, host_from_environment, main
 
 from .scripted import SELFCHECK, Scripted
 from .support import write
@@ -181,13 +181,37 @@ def test_kept_replays_go_under_the_cache_directory_and_the_report_says_where(
 
 @pytest.mark.parametrize(
     "arguments",
-    [["--no-such-flag"], ["--jobs", "many"], ["--jobs", "0"], ["--jobs", "-5"], ["--project", "/no/such/directory"]],
+    [
+        ["--no-such-flag"],
+        ["--jobs", "many"],
+        ["--jobs", "0"],
+        ["--jobs", "-5"],
+        ["--jobs", "1_0"],
+        ["--jobs", "+2"],
+        ["--jobs", " 2"],
+        ["--jobs", "٣"],
+        ["--project", "/no/such/directory"],
+    ],
 )
 def test_a_usage_error_exits_3(
     project: Path, agent: Scripted, arguments: list[str], capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert main(["--agent", "scripted", *arguments]) == 3
     assert capsys.readouterr().out == ""
+    assert agent.replayed == []
+
+
+def test_jobs_accepts_positive_ascii_digits() -> None:
+    assert _parser().parse_args(["--jobs", "2"]).jobs == 2
+
+
+def test_jobs_error_does_not_repeat_flag_name(
+    project: Path, agent: Scripted, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert main(["--agent", "scripted", "--jobs", "0"]) == 3
+    err = capsys.readouterr().err
+    assert "argument -j/--jobs: must be a positive integer" in err
+    assert ": --jobs " not in err
     assert agent.replayed == []
 
 
@@ -229,6 +253,15 @@ def test_version_does_not_eagerly_import_replay_or_agents() -> None:
 def test_asking_for_help_or_the_version_exits_0(argument: str, capsys: pytest.CaptureFixture[str]) -> None:
     assert main([argument]) == 0
     assert "constare" in capsys.readouterr().out
+
+
+def test_help_states_default_jobs(capsys: pytest.CaptureFixture[str]) -> None:
+    from constare.replay import MAX_DEFAULT_JOBS
+
+    assert main(["--help"]) == 0
+    out = capsys.readouterr().out
+    # argparse wraps help text to the terminal width, which is 80 columns in CI.
+    assert f"default: CPU count, capped at {MAX_DEFAULT_JOBS}" in " ".join(out.split())
 
 
 def test_a_crash_while_printing_the_report_exits_3(
@@ -420,6 +453,12 @@ def test_help_shows_descriptions_for_abbreviated_and_combined_flags(capsys: pyte
         out = capsys.readouterr().out
         assert "default: every file under constare/" in out
         assert "one of: claude-code" in out
+
+
+def test_help_describes_project_default_fallback(capsys: pytest.CaptureFixture[str]) -> None:
+    assert main(["--help"]) == 0
+    out = " ".join(capsys.readouterr().out.split())
+    assert "default: nearest git root above cwd, else cwd" in out
 
 
 def test_latin1_stdout_preserves_middle_dot(project: Path, agent: Scripted, monkeypatch: pytest.MonkeyPatch) -> None:

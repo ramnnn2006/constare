@@ -627,7 +627,8 @@ def test_a_fixture_stored_below_a_hook_path_does_not_count_as_that_file(machine:
 def test_a_symlink_is_not_copied_by_the_size_of_its_target(
     machine: Host, ws: Workspace, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    monkeypatch.setattr(_config, "MAX_COPY_BYTES", 100)
+    # A symlink counts as the length of its target path, which is long on macOS.
+    monkeypatch.setattr(_config, "MAX_COPY_BYTES", 1000)
     write(machine.project, ".claude/settings.json", "{}")
     outside = write(machine.project.parent, "huge.bin", "x" * 5000)
     (machine.project / ".claude" / "big.bin").symlink_to(outside)
