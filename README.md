@@ -7,7 +7,7 @@
 [![PyPI version](https://img.shields.io/pypi/v/constare)](https://pypi.org/project/constare/)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/downloads/)
 [![License MIT](https://img.shields.io/badge/license-MIT-16a34a)](LICENSE)
-[![Linux](https://img.shields.io/badge/os-Linux-lightgrey)](https://github.com/containers/bubblewrap)
+[![Linux and macOS](https://img.shields.io/badge/os-Linux%20%7C%20macOS-lightgrey)](#namespace-isolation)
 [![Discord](https://img.shields.io/badge/Discord-join%20chat-5865F2?logo=discord&logoColor=white)](https://discord.gg/K8aGUBDF6Z)
 
 constare checks that a coding agent enforces the permission rules, hooks, and sandbox settings you wrote.
@@ -20,7 +20,7 @@ Each run copies your settings into a temporary replay directory (sharing a direc
 
 - Python 3.11+ (no runtime dependencies).
 - Claude Code (`claude`) on `PATH`. Developed and tested on Linux with Claude Code 2.1.322.
-- Linux with `bwrap` (bubblewrap) for namespace isolation (no host network, fresh temp home with read-only mounts of your user settings, hooks, and `~/` includes). Without `bwrap`, constare still runs but refuses `effects` cases unless `--uncontained` is passed.
+- For containment, use Linux with `bwrap` (bubblewrap) or macOS with `sandbox-exec`. If the platform tool is missing or fails its startup check, constare refuses `effects` cases unless you pass `--uncontained`.
 - `socat`, for cases that check the agent's own sandbox.
 
 ```
@@ -287,6 +287,8 @@ With auto-allow on, the agent reports allowed commands as `by = "sandbox"`, so `
 
 On Linux, when `bwrap` works, constare re-executes into a namespace after planning. Host network is unreachable, system dirs are read-only, the home dir is empty except read-only binds, and only the run dir is writable. Your project, agent binary, Python runtime, user `settings.json` and `hooks/`, and `~/` includes are mounted read-only.
 
+On macOS, constare uses `sandbox-exec` with a Seatbelt profile to block network access and restrict file access. If `sandbox-exec` is missing, the run continues without containment and the header reports `sandbox-exec not found`.
+
 The header prints `contained` or `not contained (reason)`. Verdicts are identical either way, but `effects` cases require `--uncontained` when uncontained.
 
 On Ubuntu 24.04 with `apparmor_restrict_unprivileged_userns=1`, `bwrap` 0.9.0 has no default AppArmor profile and fails with `Operation not permitted` on `RTM_NEWADDR`. Load one for `/usr/bin/bwrap` instead of disabling the sysctl globally (`ubuntu-latest` / 26.04 ships `/etc/apparmor.d/bwrap-userns-restrict`):
@@ -391,7 +393,7 @@ In CI, only the committed `project` layer exists; `local` and `user` layers run 
 | `--format human\|json` | Output format (default: `human`). |
 | `-q`, `--quiet` | In `human` format, print only failing/unknown cases and summary. |
 | `--keep` | Keep and print replay directories. Disables batching and self-check cache. |
-| `--uncontained` | Allow `effects` cases without namespace isolation. |
+| `--uncontained` | Allow `effects` cases without containment on Linux or macOS, with host file and network access. |
 | `--no-cache` | Ignore cached self-check results. |
 
 Human output uses ANSI colors on a TTY unless `NO_COLOR` is non-empty.
