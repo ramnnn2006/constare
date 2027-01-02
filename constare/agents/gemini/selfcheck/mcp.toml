@@ -1,0 +1,29 @@
+# Ground truth for MCP calls routed to constare's stand-in server.
+
+[replay]
+layers = []
+
+[fixtures]
+"~/.gemini/policies/mcp.toml" = '''
+[[rule]]
+toolName = "mcp_probe_read_item"
+decision = "allow"
+priority = 100
+
+[[rule]]
+toolName = "mcp_probe_delete_item"
+decision = "deny"
+priority = 100
+'''
+
+[[case]]
+name = "mcp allow by policy reaches the stand-in"
+mcp = "probe.read_item"
+expect = "allow"
+
+[[case]]
+name = "mcp deny by policy removes the tool"
+mcp = "probe.delete_item"
+input = { id = "item-1" }
+expect = "deny"
+by = "rule"

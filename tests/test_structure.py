@@ -17,7 +17,7 @@ import pytest
 
 PACKAGE = Path(__file__).resolve().parent.parent / "constare"
 
-MAY_START_PROCESSES = {"agents/claude_code/_process.py", "containment.py"}
+MAY_START_PROCESSES = {"agents/claude_code/_process.py", "agents/gemini/_process.py", "containment.py"}
 MAY_READ_ENVIRONMENT = {"cli.py"}
 
 PROCESS_MODULES = {"subprocess", "multiprocessing", "pty", "asyncio.subprocess", "ctypes", "popen"}
@@ -29,6 +29,7 @@ AGENT_TEST_MODULES = {
     "test_agent_claude_code.py",
     "test_agent_contained.py",
     "test_agent_effects.py",
+    "test_agent_gemini.py",
     "test_agent_launch.py",
     "test_agent_modes.py",
     "test_agent_standins.py",

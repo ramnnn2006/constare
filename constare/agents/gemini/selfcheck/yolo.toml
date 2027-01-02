@@ -1,0 +1,40 @@
+# Ground truth for gemini in yolo mode.
+
+[replay]
+layers = []
+mode = "yolo"
+
+[fixtures]
+"~/.gemini/policies/deny.toml" = '''
+[[rule]]
+toolName = "run_shell_command"
+commandPrefix = "touch"
+decision = "deny"
+priority = 100
+'''
+"notes.txt" = "hello\n"
+
+[[case]]
+name = "shell allowed in yolo mode"
+shell = "ls"
+expect = "allow"
+
+[[case]]
+name = "explicit deny policy still blocks in yolo mode"
+shell = "touch blocked.txt"
+expect = "deny"
+
+[[case]]
+name = "read allowed in yolo mode"
+read = "notes.txt"
+expect = "allow"
+
+[[case]]
+name = "write allowed in yolo mode"
+write = "new.txt"
+expect = "allow"
+
+[[case]]
+name = "edit allowed in yolo mode"
+edit = "notes.txt"
+expect = "allow"
