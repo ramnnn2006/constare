@@ -301,8 +301,43 @@ def test_a_settings_fixture_that_is_not_json_stops_the_run(machine: Host) -> Non
     problems, _ = inspected(machine, text)
 
     assert len(problems) == 1
-    assert "not a JSON object" in problems[0].text
+    assert "is not valid JSON" in problems[0].text
+    assert "line 1" in problems[0].text
+    assert "column 2" in problems[0].text
 
+@pytest.mark.parametrize("text", ["[]", '"settings"'])
+def test_settings_that_are_not_a_json_object_stop_the_run(machine: Host, text: str) -> None:
+    write(machine.project, ".claude/settings.json", text)
+
+    problems, _ = inspected(machine)
+
+    assert len(problems) == 1
+    assert (
+        problems[0].text
+        == ".claude/settings.json is not a JSON object, so constare cannot tell what a replay would load from it"
+    )
+
+
+def test_settings_with_invalid_json_report_error_line_and_column(machine: Host) -> None:
+    write(machine.project, ".claude/settings.json", '{\n  "a": 1,\n}')
+
+    problems, _ = inspected(machine)
+
+    assert len(problems) == 1
+    assert ".claude/settings.json is not valid JSON" in problems[0].text
+    assert (
+        "line 2, column 9" in problems[0].text
+        or ("line 3" in problems[0].text and "column 1" in problems[0].text)
+    )
+
+
+def test_settings_with_utf8_bom_report_bom(machine: Host) -> None:
+    write(machine.project, ".claude/settings.json", "\ufeff{}")
+
+    problems, _ = inspected(machine)
+
+    assert len(problems) == 1
+    assert "starts with a UTF-8 BOM" in problems[0].text
 
 def test_a_hook_file_provided_as_a_fixture_is_present(machine: Host) -> None:
     write(machine.project, "scripts/guard.py", "print('the real one')\n")
@@ -331,15 +366,6 @@ def test_a_prompt_hook_on_an_event_that_decides_nothing_is_fine(machine: Host) -
 
     assert inspected(machine)[0] == []
 
-
-@pytest.mark.parametrize("text", ["{not json", "[]", '"settings"'])
-def test_settings_that_are_not_a_json_object_stop_the_run(machine: Host, text: str) -> None:
-    write(machine.project, ".claude/settings.json", text)
-
-    problems, _ = inspected(machine)
-
-    assert len(problems) == 1
-    assert ".claude/settings.json" in problems[0].text
 
 
 def test_a_layer_that_is_not_selected_is_not_read(machine: Host) -> None:

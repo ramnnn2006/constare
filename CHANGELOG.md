@@ -3,9 +3,10 @@
 ## Unreleased
 
 - Restricted `--jobs` to positive integers written with ASCII digits.
+- Report JSON parse errors (with line and column) and UTF-8 BOMs specifically instead of calling them "not a JSON object".
 - Documented the default for `-j` / `--jobs` in `--help` output (CPU count, capped at 8).
 - Clarified the `--project` `--help` description to note fallback to `cwd` when outside a git repository.
-
+- 
 ## 0.2.0 - 2026-12-27
 
 - Removed the simulated `grok`, `codex`, and `antigravity` (`agy`) adapters and `constare.policy`; only `claude-code` ships now.
