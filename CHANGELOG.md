@@ -7,6 +7,7 @@
 - Documented the default for `-j` / `--jobs` in `--help` output (CPU count, capped at 8).
 - Clarified the `--project` `--help` description to note fallback to `cwd` when outside a git repository.
 - Settings files and fixtures whose `permissions` or `hooks` have the wrong type are now rejected with a problem that names the file and key.
+- Discovered case files ending in `.toml` case-insensitively, including `.TOML` and `.Toml`.
 
 ## 0.2.0 - 2026-12-27
 
