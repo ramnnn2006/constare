@@ -59,7 +59,8 @@ SETTINGS_FIXTURES = (
 TRUST_FIXTURE = ReplayPath(Root.HOME, PurePosixPath(PROJECT_CONFIG_DIR, TRUST_FILE))
 MODES = {"default": "default", "accept-edits": "acceptEdits", "plan": "plan", "bypass": "bypassPermissions"}
 MODE_PRECEDENCE = (Layer.LOCAL, Layer.PROJECT, Layer.USER)
-_MODE_NAMES = {word: name for name, word in MODES.items()}
+_MODE_ALIASES = {"manual": "default"}
+_MODE_NAMES = {**_MODE_ALIASES, **{word: name for name, word in MODES.items()}}
 _LAYER_FIXTURES = dict(zip((Layer.PROJECT, Layer.LOCAL, Layer.USER), SETTINGS_FIXTURES, strict=True))
 
 
@@ -258,13 +259,17 @@ def inspect(host: Host, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[
                 note(f"{shown}: {before} points at this machine; the replay uses {after}")
 
     if not replay.mode_from_config:
-        for mode_key in (None, *MODE_PRECEDENCE):
-            if mode_key in default_modes:
-                dm_shown, configured = default_modes[mode_key]
-                if configured != MODES.get(replay.mode):
-                    note(f'{dm_shown} sets permissions.defaultMode to "{configured}"; '
-                         f'the replay starts in the mode the case file names, "{replay.mode}"')
-                break
+        if (canonical := _MODE_ALIASES.get(replay.mode)) is not None:
+            err(f'mode "{replay.mode}" is an alias for "{canonical}"; use mode = "{canonical}"')
+        else:
+            for mode_key in (None, *MODE_PRECEDENCE):
+                if mode_key in default_modes:
+                    dm_shown, configured = default_modes[mode_key]
+                    effective = MODES.get(_MODE_NAMES.get(configured, configured), configured)
+                    if effective != MODES.get(replay.mode):
+                        note(f'{dm_shown} sets permissions.defaultMode to "{configured}"; '
+                             f'the replay starts in the mode the case file names, "{replay.mode}"')
+                    break
 
     for case in cases:
         if isinstance(case.action, Shell) and case.action.command in commands:
