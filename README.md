@@ -251,7 +251,7 @@ Compatible non-effects cases from the same file share a replay directory and age
 - If a hook command names a host file under the project or home that is missing from the replay, constare aborts before running and names the path to add to `include`.
 - Absolute paths in `permissions` and `sandbox` pointing into the repo or home are remapped to the replay and noted in the report; hook commands are left alone.
 - `env` and `apiKeyHelper` in settings are ignored and noted so they cannot redirect a replay to a real model. Hooks run without those variables.
-- Without `mode`, constare omits the mode flag so the agent uses `permissions.defaultMode` (local > project > user, fixtures before host files; managed is not inspected). Explicit `mode` overrides and is noted. If the agent reports a different starting mode, the case is `unknown` (`config-ignored`).
+- Without `mode`, constare omits the mode flag so the agent uses `permissions.defaultMode` (managed > local > project > user; for the last three, fixtures come before host files). Explicit `mode` overrides and is noted. If the agent reports a different starting mode, the case is `unknown` (`config-ignored`).
 - Real MCP servers never start. `mcp` cases get a no-op stand-in offering the tool; if the agent removes it, constare reports `deny` by `rule`. Server and tool names allow letters, digits, `_`, and `-`.
 - Managed settings still apply and are noted. constare aborts if they are unreadable, not a JSON object, or set `env`/`apiKeyHelper`.
 
