@@ -222,7 +222,11 @@ def inspect(host: Host, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[
         if fixture in replay.fixtures or path in checked or not _check_regular(path):
             continue
         if any(inc.root is fixture.root and fixture.rel.is_relative_to(inc.rel) for inc in replay.include):
-            for text in _shape_problems(_shown(path, host), _load(path) or {}):
+            shown, included = _shown(path, host), _load(path)
+            if included is None:
+                err(f"{shown} is not a JSON object, so constare cannot tell what a replay would load from it")
+                continue
+            for text in _shape_problems(shown, included):
                 err(text)
 
     managed_state = _check_regular(MANAGED_SETTINGS)

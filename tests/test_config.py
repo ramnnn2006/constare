@@ -452,6 +452,17 @@ def test_included_settings_with_the_wrong_type_stop_the_run(machine: Host, inclu
     assert [problem.text for problem in problems] == [deny_problem(name) for name in shown]
 
 
+@pytest.mark.parametrize("text", ["{not json", "[]", '"settings"'])
+def test_included_settings_that_are_not_a_json_object_stop_the_run(machine: Host, text: str) -> None:
+    write(machine.project, ".claude/settings.json", text)
+
+    problems, _ = inspected(machine, '[replay]\nlayers = []\ninclude = [".claude/settings.json"]\n' + ONE_CASE)
+
+    assert [problem.text for problem in problems] == [
+        ".claude/settings.json is not a JSON object, so constare cannot tell what a replay would load from it"
+    ]
+
+
 def test_a_fixture_that_replaces_included_settings_is_checked_instead_of_them(machine: Host) -> None:
     write(machine.project, ".claude/settings.json", DENY_IS_A_NUMBER)
     replay = '[replay]\nlayers = []\ninclude = [".claude/settings.json"]\n'
