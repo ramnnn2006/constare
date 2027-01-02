@@ -216,6 +216,14 @@ def inspect(host: Host, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[
     for layer, fixture in _LAYER_FIXTURES.items():
         if fixture in replay.fixtures:
             add_source(f'the fixture "{fixture}"', _parse(replay.fixtures[fixture]), False, True, layer)
+    checked = {path for layer, path in _layer_settings(host, user) if layer in replay.layers}
+    for fixture in SETTINGS_FIXTURES:
+        path = (host.home if fixture.root is Root.HOME else host.project) / fixture.rel
+        if fixture in replay.fixtures or path in checked or not _check_regular(path):
+            continue
+        if any(inc.root is fixture.root and fixture.rel.is_relative_to(inc.rel) for inc in replay.include):
+            for text in _shape_problems(_shown(path, host), _load(path) or {}):
+                err(text)
 
     managed_state = _check_regular(MANAGED_SETTINGS)
     conn_or = " or ".join(CONNECTION_KEYS)
