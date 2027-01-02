@@ -72,9 +72,46 @@ def _layer_settings(host: Host, user: Path) -> tuple[tuple[Layer, Path], ...]:
     )
 
 
-def _parse_json(text: str) -> Settings | None:
+def _strip_jsonc_comments(text: str) -> str:
+    """Strip // and /* */ comments outside JSON string literals."""
+    out: list[str] = []
+    i = 0
+    n = len(text)
+    in_string = False
+    while i < n:
+        ch = text[i]
+        if in_string:
+            out.append(ch)
+            if ch == "\\" and i + 1 < n:
+                out.append(text[i + 1])
+                i += 2
+                continue
+            if ch == '"':
+                in_string = False
+            i += 1
+            continue
+        if ch == '"':
+            in_string = True
+            out.append(ch)
+            i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "/":
+            i += 2
+            while i < n and text[i] not in "\r\n":
+                i += 1
+        elif ch == "/" and i + 1 < n and text[i + 1] == "*":
+            i += 2
+            while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
+                i += 1
+            i += 2 if i + 1 < n else 1
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def parse_json(text: str) -> Settings | None:
     try:
-        parsed = json.loads(text)
+        parsed = json.loads(_strip_jsonc_comments(text))
     except ValueError:
         return None
     return parsed if isinstance(parsed, dict) else None
@@ -82,7 +119,7 @@ def _parse_json(text: str) -> Settings | None:
 
 def _load_json(path: Path) -> Settings | None:
     try:
-        return _parse_json(path.read_text(encoding="utf-8"))
+        return parse_json(path.read_text(encoding="utf-8"))
     except (OSError, UnicodeDecodeError):
         return None
 
@@ -132,7 +169,7 @@ def configured_mode(host: Host, replay: ReplaySettings) -> str:
     for layer in MODE_PRECEDENCE:
         fixture = _LAYER_FIXTURES[layer]
         if fixture in replay.fixtures:
-            word = _default_mode(_parse_json(replay.fixtures[fixture]))
+            word = _default_mode(parse_json(replay.fixtures[fixture]))
         else:
             word = _default_mode(_load_json(files[layer])) if layer in replay.layers else None
         if word is not None:
@@ -279,7 +316,7 @@ def inspect(host: Host, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[
 
     for _layer, fixture in _LAYER_FIXTURES.items():
         if fixture in replay.fixtures:
-            parsed = _parse_json(replay.fixtures[fixture])
+            parsed = parse_json(replay.fixtures[fixture])
             if parsed is None:
                 err(f'the fixture "{fixture}" is not a JSON object')
             else:
@@ -319,6 +356,14 @@ def inspect(host: Host, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[
         else:
             note(f"system settings in {sys_settings} also apply to the agent")
             sources.append((str(sys_settings), sys_parsed))
+            sys_mcp = sys_parsed.get("mcpServers")
+            if isinstance(sys_mcp, dict) and sys_mcp:
+                err(f"{sys_settings} defines mcpServers, which a replay cannot disable")
+            sys_sec = sys_parsed.get("security")
+            sys_auth = sys_sec.get("auth") if isinstance(sys_sec, dict) else None
+            sys_selected = sys_auth.get("selectedType") if isinstance(sys_auth, dict) else None
+            if isinstance(sys_selected, str) and sys_selected != "gemini-api-key":
+                err(f'{sys_settings} selects auth type "{sys_selected}", which a replay cannot override')
     if _has_toml_files(system_policies_dir()):
         note(f"system policies in {system_policies_dir()} also apply to the agent")
 
@@ -344,7 +389,7 @@ def inspect(host: Host, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[
     return problems, notes
 
 
-def _copy_tree(src: Path, dst: Path) -> None:
+def _copy_tree(src: Path, dst: Path, *, skip_files: frozenset[str] = frozenset()) -> None:
     if not src.is_dir():
         return
     for root, dirs, files in os.walk(src, followlinks=False):
@@ -354,6 +399,8 @@ def _copy_tree(src: Path, dst: Path) -> None:
         for d in dirs:
             (target_dir / d).mkdir(exist_ok=True)
         for f in files:
+            if f in skip_files:
+                continue
             src_file = Path(root) / f
             if _check_regular(src_file) is True:
                 shutil.copy2(src_file, target_dir / f)
@@ -372,7 +419,7 @@ def install(ws: Workspace, host: Host, layers: frozenset[Layer]) -> None:
         _copy_tree(user / USER_POLICIES_DIR, replay_user / USER_POLICIES_DIR)
 
     if Layer.PROJECT in layers:
-        _copy_tree(host.project / PROJECT_CONFIG_DIR, ws.project / PROJECT_CONFIG_DIR)
+        _copy_tree(host.project / PROJECT_CONFIG_DIR, ws.project / PROJECT_CONFIG_DIR, skip_files=frozenset({".env"}))
 
     trust = _host_trust_decision(host, user) or "TRUST_FOLDER"
     (replay_user / TRUSTED_FOLDERS).write_text(
@@ -381,16 +428,41 @@ def install(ws: Workspace, host: Host, layers: frozenset[Layer]) -> None:
     )
 
 
-def _is_non_symlink_regular(path: Path) -> tuple[bool, str | None]:
-    """Return (exists, error_reason) without following symlinks."""
+def check_no_symlinks(path: Path, stop_at: Path) -> str | None:
+    """Verify neither `path` nor any parent directory under `stop_at` is a symlink."""
+    cur = path
+    while True:
+        try:
+            st = os.lstat(cur)
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            return f"{cur} cannot be inspected: {error}"
+        else:
+            if stat.S_ISLNK(st.st_mode):
+                return f"{cur} is a symlink, so constare refuses to write through it"
+        if cur == stop_at or cur.parent == cur:
+            break
+        cur = cur.parent
+    return None
+
+
+def ensure_owner_writable(path: Path) -> None:
+    st = os.lstat(path)
+    if not (st.st_mode & stat.S_IWUSR):
+        os.chmod(path, st.st_mode | stat.S_IWUSR)
+
+
+def _is_non_symlink_regular(path: Path, stop_at: Path) -> tuple[bool, str | None]:
+    """Return (exists, error_reason) without following symlinks on the file or its parents."""
+    if (sym_err := check_no_symlinks(path, stop_at)) is not None:
+        return True, sym_err
     try:
         st = os.lstat(path)
     except FileNotFoundError:
         return False, None
     except OSError as error:
         return True, f"{path} cannot be inspected: {error}"
-    if stat.S_ISLNK(st.st_mode):
-        return True, f"{path} is a symlink, so constare refuses to modify it"
     if not stat.S_ISREG(st.st_mode):
         return True, f"{path} is not a regular file"
     return True, None
@@ -399,7 +471,7 @@ def _is_non_symlink_regular(path: Path) -> tuple[bool, str | None]:
 def neutralise(ws: Workspace) -> str | None:
     """Strip external MCP/auth overrides without following symlinks and select `gemini-api-key` auth."""
     proj_settings_path = ws.project / PROJECT_SETTINGS
-    proj_exists, proj_err = _is_non_symlink_regular(proj_settings_path)
+    proj_exists, proj_err = _is_non_symlink_regular(proj_settings_path, ws.root)
     if proj_err is not None:
         return proj_err
     if proj_exists:
@@ -413,16 +485,18 @@ def neutralise(ws: Workspace) -> str | None:
             proj_sec["auth"].pop("selectedType", None)
             changed = True
         if changed:
+            ensure_owner_writable(proj_settings_path)
             proj_settings_path.write_text(json.dumps(proj_settings, indent=2) + "\n", encoding="utf-8")
 
     user_settings_path = config_dir(ws) / USER_SETTINGS
-    user_exists, user_err = _is_non_symlink_regular(user_settings_path)
+    user_exists, user_err = _is_non_symlink_regular(user_settings_path, ws.root)
     if user_err is not None:
         return user_err
     if user_exists:
         settings = _load_json(user_settings_path)
         if settings is None:
             return f"{user_settings_path} is not a JSON object"
+        ensure_owner_writable(user_settings_path)
     else:
         config_dir(ws).mkdir(parents=True, exist_ok=True)
         settings = {}
@@ -441,6 +515,14 @@ def neutralise(ws: Workspace) -> str | None:
     return None
 
 
+def _expand_hook_command(command: str, ws: Workspace) -> tuple[str, ...]:
+    expanded = _VAR_PATTERN.sub(
+        lambda m: str(ws.project if (m.group(1) or m.group(2)) == "GEMINI_PROJECT_DIR" else ws.home),
+        command,
+    )
+    return (command, expanded) if expanded != command else (command,)
+
+
 @dataclass(frozen=True, slots=True)
 class ReplayConfig:
     hook_commands: tuple[str, ...]
@@ -451,7 +533,8 @@ def read_replay_config(ws: Workspace) -> ReplayConfig:
     commands: list[str] = []
     for path in (ws.project / PROJECT_SETTINGS, config_dir(ws) / USER_SETTINGS, system_settings_path()):
         if (settings := _load_json(path)) is not None:
-            commands.extend(_hook_commands(settings))
+            for cmd in _hook_commands(settings):
+                commands.extend(_expand_hook_command(cmd, ws))
     trusted = _load_json(config_dir(ws) / TRUSTED_FOLDERS)
     untrusted = isinstance(trusted, dict) and trusted.get(str(ws.project)) == "DO_NOT_TRUST"
     return ReplayConfig(tuple(dict.fromkeys(commands)), untrusted)

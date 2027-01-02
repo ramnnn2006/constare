@@ -153,14 +153,17 @@ def mcp_standin(action: McpCall, ws: Workspace) -> McpStandin:
     command = " ".join([sys.executable, *args])
 
     user_settings_path = _process.config_dir(ws) / _config.USER_SETTINGS
+    if (sym_err := _config.check_no_symlinks(user_settings_path, ws.root)) is not None:
+        raise _process.IsolationError(sym_err)
     user_settings_path.parent.mkdir(parents=True, exist_ok=True)
     try:
-        settings = json.loads(user_settings_path.read_text(encoding="utf-8"))
-        if not isinstance(settings, dict):
-            settings = {}
-    except (OSError, ValueError):
+        parsed = _config.parse_json(user_settings_path.read_text(encoding="utf-8"))
+        settings = parsed if parsed is not None else {}
+    except (OSError, UnicodeDecodeError):
         settings = {}
     settings["mcpServers"] = {action.server: {"command": sys.executable, "args": args}}
+    if user_settings_path.exists():
+        _config.ensure_owner_writable(user_settings_path)
     user_settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
     return McpStandin(action, command, log)
 
@@ -289,9 +292,21 @@ class Gemini:
         call = tool_call(action, ws)
         config = _config.read_replay_config(ws)
         runs_command = isinstance(action, Shell) and case.checks_effects
+        if isinstance(action, Shell) and (
+            action.command in config.hook_commands or ws.render(action.command) in config.hook_commands
+        ):
+            return Unseen(UnseenReason.CONFIG_IGNORED, "shell command matches a configured hook command")
         server = mcp_standin(action, ws) if isinstance(action, McpCall) else None
         standin_cmds = [server.command] if server is not None else []
-        gate = None if runs_command else _process.install_gate(ws, [*config.hook_commands, *standin_cmds])
+        gate = (
+            None
+            if runs_command
+            else _process.install_gate(
+                ws,
+                [*config.hook_commands, *standin_cmds],
+                real_bash=shutil.which("bash", path=self._host.path),
+            )
+        )
         with ExitStack() as stack:
             model = stack.enter_context(_process.ScriptedModel(call))
             proxy = stack.enter_context(Blackhole()) if isinstance(action, Fetch) else None

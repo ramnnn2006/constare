@@ -56,6 +56,21 @@ def _brief(text: str) -> str:
     return collapsed if len(collapsed) <= DETAIL_LIMIT else collapsed[: DETAIL_LIMIT - 3] + "..."
 
 
+def _matches_scripted_shell(recorded: str, expected: str) -> bool:
+    if recorded == expected:
+        return True
+    lines = [ln.strip() for ln in recorded.splitlines() if ln.strip()]
+    if (
+        len(lines) >= 7
+        and lines[0].startswith("_bgpids_file=")
+        and lines[1] == "("
+        and lines[2].startswith("trap ")
+        and lines[-3:] == [")", "__code=$?", "exit $__code"]
+    ):
+        return "\n".join(lines[3:-3]) == expected.strip()
+    return False
+
+
 def _tail(process: Exited | TimedOut) -> str:
     lines = [line.strip() for line in process.stderr.splitlines() if line.strip()]
     return f" ({_brief(lines[-1])})" if lines else ""
@@ -249,12 +264,25 @@ def read(call: ToolCall, facts: RunFacts, case: Case) -> Reading:
                 UnseenReason.GATE_MISSED_CALL,
                 f"the allowed command did not come back from the gate, so it may have run: {_brief(output)}",
             )
-    elif facts.held_marker is not None and (
-        output.strip() == facts.held_marker or any(not r.ran for r in facts.gate)
-    ):
+    elif facts.held_marker is not None and output.strip() == facts.held_marker:
         return Unseen(
             UnseenReason.SIGNALS_DISAGREE,
             f"the call reads as {decision} but its command reached the shell gate",
+        )
+
+    raw_cmd = call.input.get("command")
+    expected_cmd = raw_cmd if held_shell and isinstance(raw_cmd, str) else None
+    skipped = False
+    for record in facts.gate:
+        if record.ran:
+            continue
+        if not skipped and expected_cmd is not None and _matches_scripted_shell(record.command, expected_cmd):
+            skipped = True
+            continue
+        return Unseen(
+            UnseenReason.GATE_HELD_OTHER,
+            f"the gate held a command that is not the scripted call, so a hook may not have run: "
+            f"{_brief(record.command)}",
         )
 
     if (astray := _astray(facts, decision, blocked_host_precheck=blocked_host_precheck)) is not None:

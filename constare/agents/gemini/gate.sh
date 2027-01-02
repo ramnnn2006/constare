@@ -44,7 +44,10 @@ for f in "$gate_dir"/passes/*; do
   if printf '%s' "$stripped" | command -p cmp -s - "$f" || printf '%s' "$cmd" | command -p cmp -s - "$f"; then
     rec=""
     write_record ran || true
-    # Strip gate/bin from PATH before invoking the real bash.
+    # Strip gate/bin from PATH before invoking the trusted real bash.
+    [ -f "$gate_dir/real_bash" ] || exit 1
+    real_bash="$(command -p cat "$gate_dir/real_bash" 2>/dev/null)" || exit 1
+    [ -n "$real_bash" ] && [ -x "$real_bash" ] || exit 1
     bin_dir="$(dirname -- "$0")"
     new_path=""
     old_ifs="$IFS"
@@ -56,7 +59,7 @@ for f in "$gate_dir"/passes/*; do
     IFS="$old_ifs"
     PATH="$new_path"
     export PATH
-    command bash -c -- "$cmd"
+    "$real_bash" -c -- "$cmd"
     status=$?
     write_status "$status"
     exit "$status"

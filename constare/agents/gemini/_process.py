@@ -11,6 +11,7 @@ import json
 import os
 import re
 import secrets
+import shutil
 import signal
 import stat
 import subprocess
@@ -278,7 +279,7 @@ class GateRecord:
     exit_code: int | None
 
 
-def install_gate(ws: Workspace, passes: Sequence[str] = ()) -> GateFiles:
+def install_gate(ws: Workspace, passes: Sequence[str] = (), *, real_bash: str | None = None) -> GateFiles:
     """Install the `bash` wrapper on PATH under `ws.root` so `run_shell_command` is intercepted."""
     gate_dir = ws.root / "gate"
     bin_dir = gate_dir / "bin"
@@ -286,6 +287,12 @@ def install_gate(ws: Workspace, passes: Sequence[str] = ()) -> GateFiles:
     records_dir = gate_dir / "records"
     for directory in (gate_dir, bin_dir, passes_dir, records_dir):
         directory.mkdir(parents=True, exist_ok=True)
+    resolved_bash = (
+        real_bash
+        if real_bash and os.path.isabs(real_bash)
+        else (shutil.which("bash", path="/bin:/usr/bin") or "/bin/bash")
+    )
+    (gate_dir / "real_bash").write_text(resolved_bash, encoding="utf-8")
     nonce = secrets.token_hex(12)
     (gate_dir / "nonce").write_text(nonce, encoding="utf-8")
     bash_wrapper = bin_dir / "bash"

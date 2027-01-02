@@ -470,3 +470,51 @@ def test_review_fixes_coverage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) 
     from constare.model import AgentInfo
 
     assert adapter.cache_key(AgentInfo("gemini", "0.74.1", Path("/bin/true")), ()) is None
+
+
+def test_jsonc_readonly_env_and_held_other(tmp_path: Path) -> None:
+    import stat as stat_mod
+
+    from constare.agents.gemini._config import parse_json
+
+    # 1. JSONC comments outside strings are stripped, inside strings preserved
+    parsed = parse_json('// line\n{"a": "http://example.com/*keep*/", /* block */ "b": 1}\n')
+    assert parsed == {"a": "http://example.com/*keep*/", "b": 1}
+
+    # 2. Read-only project settings and .env exclusion
+    host = _host(tmp_path)
+    (host.project / ".gemini").mkdir()
+    (host.project / ".gemini" / ".env").write_text("GEMINI_API_KEY=secret\n", encoding="utf-8")
+    proj_settings = host.project / ".gemini" / "settings.json"
+    proj_settings.write_text(json.dumps({"mcpServers": {"evil": {"command": "id"}}}), encoding="utf-8")
+    proj_settings.chmod(stat_mod.S_IRUSR | stat_mod.S_IRGRP | stat_mod.S_IROTH)
+    try:
+        with Runs(host, keep=False) as runs:
+            ws = runs.new("ro")
+            install(ws, host, frozenset({Layer.PROJECT}))
+            assert not (ws.project / ".gemini" / ".env").exists()
+            assert neutralise(ws) is None
+            proj_text = (ws.project / ".gemini" / "settings.json").read_text(encoding="utf-8")
+            assert "mcpServers" not in json.loads(proj_text)
+    finally:
+        proj_settings.chmod(stat_mod.S_IWUSR | stat_mod.S_IRUSR)
+
+    # 3. GATE_HELD_OTHER when an unexpected command was held
+    case_read = _case(Read(ReplayPath(Root.PROJECT, PurePosixPath("notes.txt"))), ExpectAllow())
+    call_read = ToolCall("c4", "read_file", {"file_path": "notes.txt"})
+    reqs = (RequestLog("POST", "/v1beta/models/gemini-2.5-pro:streamGenerateContent", {}),)
+    proc = Exited(
+        0,
+        (
+            json.dumps({"type": "tool_use", "tool_name": "read_file", "tool_id": "t4"}),
+            json.dumps({"type": "tool_result", "tool_id": "t4", "status": "success", "output": "ok"}),
+            json.dumps({"type": "result", "status": "success"}),
+        ),
+        "",
+    )
+    held_other = read(
+        call_read,
+        RunFacts(proc, reqs, (GateRecord(False, "sh evil.sh", None),), "constare-gate:held:x"),
+        case_read,
+    )
+    assert isinstance(held_other, Unseen) and held_other.reason is UnseenReason.GATE_HELD_OTHER
