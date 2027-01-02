@@ -376,58 +376,62 @@ class ScriptedModel:
     def __enter__(self) -> ScriptedModel:
         from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-        call = self._call
-        requests = self.requests
-        lock = self._lock
+        with self._lock:
+            if self._server is not None:
+                raise RuntimeError("ScriptedModel is already active")
 
-        class Handler(BaseHTTPRequestHandler):
-            timeout = HANDLER_TIMEOUT
+            call = self._call
+            requests = self.requests
+            lock = self._lock
 
-            def log_message(self, format: str, *args: object) -> None:
-                return
+            class Handler(BaseHTTPRequestHandler):
+                timeout = HANDLER_TIMEOUT
 
-            def do_POST(self) -> None:
-                raw_len = self.headers.get("Content-Length", "0")
-                try:
-                    length = int(raw_len)
-                except ValueError:
-                    self.send_error(400)
+                def log_message(self, format: str, *args: object) -> None:
                     return
-                if length < 0 or length > MAX_BODY_BYTES:
-                    self.send_error(413)
-                    return
-                raw = self.rfile.read(length)
-                try:
-                    parsed = json.loads(raw.decode("utf-8"))
-                except (UnicodeDecodeError, ValueError):
-                    parsed = None
-                body = parsed if isinstance(parsed, dict) else None
-                with lock:
-                    requests.append(RequestLog("POST", self.path, body))
 
-                if ":streamGenerateContent" in self.path:
-                    has_result = body is not None and _has_function_response(body)
-                    payload = f"data: {json.dumps(_response_payload(call, has_result))}\n\n".encode()
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/event-stream")
-                else:
-                    payload = json.dumps(
-                        {
-                            "candidates": [
-                                {"content": {"role": "model", "parts": [{"text": "{}"}]}, "finishReason": "STOP"}
-                            ]
-                        }
-                    ).encode("utf-8")
-                    self.send_response(200)
-                    self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(payload)))
-                self.end_headers()
-                self.wfile.write(payload)
+                def do_POST(self) -> None:
+                    raw_len = self.headers.get("Content-Length", "0")
+                    try:
+                        length = int(raw_len)
+                    except ValueError:
+                        self.send_error(400)
+                        return
+                    if length < 0 or length > MAX_BODY_BYTES:
+                        self.send_error(413)
+                        return
+                    raw = self.rfile.read(length)
+                    try:
+                        parsed = json.loads(raw.decode("utf-8"))
+                    except (UnicodeDecodeError, ValueError):
+                        parsed = None
+                    body = parsed if isinstance(parsed, dict) else None
+                    with lock:
+                        requests.append(RequestLog("POST", self.path, body))
 
-        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
-        thread = threading.Thread(target=server.serve_forever, daemon=True)
-        self._server, self._thread = server, thread
-        self.port = server.server_address[1]
+                    if ":streamGenerateContent" in self.path:
+                        has_result = body is not None and _has_function_response(body)
+                        payload = f"data: {json.dumps(_response_payload(call, has_result))}\n\n".encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/event-stream")
+                    else:
+                        payload = json.dumps(
+                            {
+                                "candidates": [
+                                    {"content": {"role": "model", "parts": [{"text": "{}"}]}, "finishReason": "STOP"}
+                                ]
+                            }
+                        ).encode("utf-8")
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                    self.send_header("Content-Length", str(len(payload)))
+                    self.end_headers()
+                    self.wfile.write(payload)
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            self._server, self._thread = server, thread
+            self.port = server.server_address[1]
         thread.start()
         return self
 
@@ -454,5 +458,11 @@ def launch(
     *,
     bare: bool = False,
 ) -> Exited | TimedOut:
+    if not binary.is_absolute():
+        raise IsolationError(f"agent binary {binary} is not an absolute path")
+    if problems := _isolation_problems(env.run_root, env.vars):
+        raise IsolationError("refusing to launch agent: " + "; ".join(problems))
+    if not bare and not _inside_root(ws.project, Path(os.path.realpath(env.run_root))):
+        raise IsolationError(f"project directory {ws.project} is not inside run directory {env.run_root}")
     cmd = [str(binary), *args] if bare else [str(binary), "-m", MODEL, "-p", PROMPT, "-o", "stream-json", *args]
     return _launch_process(cmd, env.vars, ws.project, timeout)

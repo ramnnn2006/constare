@@ -160,11 +160,7 @@ def mcp_standin(action: McpCall, ws: Workspace) -> McpStandin:
             settings = {}
     except (OSError, ValueError):
         settings = {}
-    mcp_servers = settings.get("mcpServers")
-    if not isinstance(mcp_servers, dict):
-        mcp_servers = {}
-        settings["mcpServers"] = mcp_servers
-    mcp_servers[action.server] = {"command": sys.executable, "args": args}
+    settings["mcpServers"] = {action.server: {"command": sys.executable, "args": args}}
     user_settings_path.write_text(json.dumps(settings, indent=2) + "\n", encoding="utf-8")
     return McpStandin(action, command, log)
 
@@ -203,7 +199,15 @@ class Gemini:
         return AgentInfo(self.id, version.group(), binary)
 
     def cache_key(self, info: AgentInfo, probes: Sequence[Case]) -> str | None:
-        if not __package__ or not mcp_server.__package__:
+        if (
+            mcp_standin is not _ORIG_MCP_STANDIN
+            or tool_call is not _ORIG_TOOL_CALL
+            or mode_args is not _ORIG_MODE_ARGS
+            or _process.ScriptedModel is not _ORIG_SCRIPTED_MODEL
+            or Blackhole is not _ORIG_BLACKHOLE
+            or not __package__
+            or not mcp_server.__package__
+        ):
             return None
         try:
             binary = Path(os.path.realpath(info.binary))
@@ -219,6 +223,22 @@ class Gemini:
             }
         except OSError:
             return None
+        sys_settings_path = _config.system_settings_path()
+        try:
+            sys_settings_hash: str = hashlib.sha256(sys_settings_path.read_bytes()).hexdigest()
+        except FileNotFoundError:
+            sys_settings_hash = "absent"
+        except OSError:
+            return None
+        sys_policies: dict[str, str] = {}
+        sys_policies_dir = _config.system_policies_dir()
+        if sys_policies_dir.is_dir():
+            try:
+                for entry in sorted(sys_policies_dir.iterdir(), key=lambda p: p.name):
+                    if entry.name.endswith(".toml") and entry.is_file():
+                        sys_policies[entry.name] = hashlib.sha256(entry.read_bytes()).hexdigest()
+            except OSError:
+                return None
         payload = {
             "constare": __version__,
             "python": sys.executable,
@@ -226,6 +246,8 @@ class Gemini:
             "agent": [info.id, info.version, str(binary), st.st_size, st.st_mtime_ns],
             "gate": gate_hash,
             "sources": sources,
+            "system_settings": sys_settings_hash,
+            "system_policies": sys_policies,
             "modes": sorted(MODES.items()),
             "probes": [
                 {
@@ -288,3 +310,10 @@ class Gemini:
             fetch=_signals.FetchFacts(action.url, tuple(proxy.hosts)) if isinstance(action, Fetch) and proxy else None,
         )
         return _signals.read(call, facts, case)
+
+
+_ORIG_MCP_STANDIN = mcp_standin
+_ORIG_TOOL_CALL = tool_call
+_ORIG_MODE_ARGS = mode_args
+_ORIG_SCRIPTED_MODEL = _process.ScriptedModel
+_ORIG_BLACKHOLE = Blackhole

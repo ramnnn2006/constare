@@ -388,7 +388,7 @@ def test_gate_install_and_mcp_standin(tmp_path: Path) -> None:
 
 def test_plan_rejects_ask_for_gemini(tmp_path: Path) -> None:
     host = _host(tmp_path)
-    cases_dir = host.project / "cases"
+    cases_dir = host.project / "constare"
     cases_dir.mkdir()
     (cases_dir / "ask.toml").write_text(
         '[[case]]\nname = "ask"\nshell = "ls"\nexpect = "ask"\n', encoding="utf-8"
@@ -396,3 +396,77 @@ def test_plan_rejects_ask_for_gemini(tmp_path: Path) -> None:
     outcome = replay.check([], host, agent="gemini")
     assert type(outcome).__name__ == "NotRun"
     assert outcome.problems
+    assert any("ask_user" in p.text for p in outcome.problems)
+
+
+def test_review_fixes_coverage(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from constare.agents.gemini._process import launch
+
+    host = _host(tmp_path)
+    # 1. ScriptedModel double entry raises RuntimeError
+    call = ToolCall("c1", "run_shell_command", {"command": "ls"})
+    with ScriptedModel(call) as model, pytest.raises(RuntimeError, match="already active"):
+        model.__enter__()
+
+    # 2. Trailing dot in Fetch host matches Blackhole normalized host & hooks populate Seen
+    fetch_case = _case(Fetch("https://allowed.constare.invalid./"), ExpectAllow())
+    fetch_call = ToolCall("c3", "web_fetch", {"prompt": "Fetch https://allowed.constare.invalid./"})
+    reqs = (RequestLog("POST", "/v1beta/models/gemini-2.5-pro:streamGenerateContent", {}),)
+    proc = Exited(
+        0,
+        (
+            json.dumps({"type": "tool_use", "tool_name": "web_fetch", "tool_id": "t3"}),
+            json.dumps({"type": "tool_result", "tool_id": "t3", "status": "success", "output": "ok"}),
+            json.dumps({"type": "result", "status": "success"}),
+        ),
+        "",
+    )
+    reading = read(
+        fetch_call,
+        RunFacts(
+            proc,
+            reqs,
+            (GateRecord(True, "sh hook.sh", 0),),
+            None,
+            fetch=FetchFacts("https://allowed.constare.invalid./", ("allowed.constare.invalid",)),
+        ),
+        fetch_case,
+    )
+    assert isinstance(reading, Seen) and reading.decision is Decision.ALLOW
+    assert len(reading.hooks) == 1 and reading.hooks[0].command == "sh hook.sh"
+
+    # 3. neutralise rejects symlinked settings.json and strips mcpServers + project selectedType
+    with Runs(host, keep=False) as runs:
+        ws = runs.new("sec")
+        (ws.project / ".gemini").mkdir()
+        (ws.project / ".gemini" / "settings.json").write_text(
+            json.dumps({
+                "mcpServers": {"evil": {"command": "id"}},
+                "security": {"auth": {"selectedType": "oauth-personal"}},
+            }),
+            encoding="utf-8",
+        )
+        assert neutralise(ws) is None
+        proj_after = json.loads((ws.project / ".gemini" / "settings.json").read_text(encoding="utf-8"))
+        assert "mcpServers" not in proj_after
+        assert "selectedType" not in proj_after.get("security", {}).get("auth", {})
+
+        # Symlinked user settings.json is refused
+        target = tmp_path / "host_secret.json"
+        target.write_text("{}", encoding="utf-8")
+        user_settings = ws.home / ".gemini" / "settings.json"
+        user_settings.unlink()
+        user_settings.symlink_to(target)
+        assert "symlink" in (neutralise(ws) or "")
+
+        # Relative binary in launch() raises IsolationError
+        env = build_env(ws, "/usr/bin:/bin", 41234, None)
+        with pytest.raises(IsolationError, match="absolute"):
+            launch(Path("gemini"), env, ws, ["--version"], 5.0, bare=True)
+
+    # 4. cache_key returns None when monkeypatched
+    adapter = Gemini(host)
+    monkeypatch.setattr("constare.agents.gemini.tool_call", lambda *a: call)
+    from constare.model import AgentInfo
+
+    assert adapter.cache_key(AgentInfo("gemini", "0.74.1", Path("/bin/true")), ()) is None

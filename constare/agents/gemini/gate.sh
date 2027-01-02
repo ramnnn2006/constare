@@ -56,7 +56,7 @@ for f in "$gate_dir"/passes/*; do
     IFS="$old_ifs"
     PATH="$new_path"
     export PATH
-    command -p bash -c -- "$cmd"
+    command bash -c -- "$cmd"
     status=$?
     write_status "$status"
     exit "$status"

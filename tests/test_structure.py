@@ -1,9 +1,9 @@
 """Rules about the package's shape that keep an agent process isolated.
 
-Two modules are listed in MAY_START_PROCESSES: `agents/claude_code/_process.py`
-and `containment.py`. One module (`cli.py`) may read the environment.
-Everything else receives what it needs as values, so a new code path cannot
-start the agent with an inherited environment by accident.
+Three modules are listed in MAY_START_PROCESSES: `agents/claude_code/_process.py`,
+`agents/gemini/_process.py`, and `containment.py`. One module (`cli.py`) may read
+the environment. Everything else receives what it needs as values, so a new code
+path cannot start the agent with an inherited environment by accident.
 """
 
 from __future__ import annotations

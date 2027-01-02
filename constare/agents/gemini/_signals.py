@@ -12,7 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
-from ...model import Case, Decision, Fetch, Mechanism, Reading, Seen, Shell, ToolResult, Unseen, UnseenReason
+from ...model import Case, Decision, Fetch, HookRun, Mechanism, Reading, Seen, Shell, ToolResult, Unseen, UnseenReason
 from ...standins.mcp_server import StandinLog
 from ._process import Exited, GateRecord, RequestLog, TimedOut, ToolCall
 
@@ -88,7 +88,7 @@ def _parse_events(stdout: Sequence[str]) -> _ParsedStream:
 
 
 def _normalize_host(raw: str) -> str:
-    host = raw.strip()
+    host = raw.strip().rstrip(".")
     if host.startswith("[") and host.endswith("]"):
         host = host[1:-1]
     if ":" in host:
@@ -261,10 +261,11 @@ def read(call: ToolCall, facts: RunFacts, case: Case) -> Reading:
         return astray
 
     executed = decision is Decision.ALLOW and not held_shell
+    hooks = tuple(HookRun(r.command, r.exit_code if r.exit_code is not None else 0) for r in facts.gate if r.ran)
     return Seen(
         decision,
         by,
         detail=_brief(output) if decision is not Decision.ALLOW and output else None,
-        hooks=(),
+        hooks=hooks,
         result=ToolResult(status == "success", output) if executed else None,
     )

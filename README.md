@@ -19,7 +19,7 @@ Each run copies your settings into a temporary replay directory (sharing a direc
 ## Requirements
 
 - Python 3.11+ (no runtime dependencies).
-- Claude Code (`claude`) on `PATH`. Developed and tested on Linux with Claude Code 2.1.322.
+- Claude Code (`claude`) on `PATH` for the default `claude-code` adapter (developed and tested on Linux with Claude Code 2.1.322), or Gemini CLI (`gemini`) on `PATH` when using `--agent gemini` (verified on `0.74.1`).
 - Linux with `bwrap` (bubblewrap) for namespace isolation (no host network, fresh temp home with read-only mounts of your user settings, hooks, and `~/` includes). Without `bwrap`, constare still runs but refuses `effects` cases unless `--uncontained` is passed.
 - `socat`, for cases that check the agent's own sandbox.
 

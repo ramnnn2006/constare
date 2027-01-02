@@ -302,20 +302,23 @@ def inspect(host: Host, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[
                 tomllib.loads(text)
             except tomllib.TOMLDecodeError as error:
                 err(f'the fixture "{fixture}" is not valid TOML: {error}')
-            note(
-                f'fixture "{fixture}" is in {PROJECT_POLICIES_DIR}/, which Gemini CLI 0.74.1 '
-                "disables upstream"
-            )
+            if fixture.root is Root.PROJECT:
+                note(
+                    f'fixture "{fixture}" is in {PROJECT_POLICIES_DIR}/, which Gemini CLI 0.74.1 '
+                    "disables upstream"
+                )
 
     sys_settings = system_settings_path()
     sys_state = _check_regular(sys_settings)
     if sys_state is False:
         err(f"{sys_settings} applies to every agent process and is not a regular file")
     elif sys_state is True:
-        if _load_json(sys_settings) is None:
+        sys_parsed = _load_json(sys_settings)
+        if sys_parsed is None:
             err(f"{sys_settings} is not a JSON object")
         else:
             note(f"system settings in {sys_settings} also apply to the agent")
+            sources.append((str(sys_settings), sys_parsed))
     if _has_toml_files(system_policies_dir()):
         note(f"system policies in {system_policies_dir()} also apply to the agent")
 
@@ -378,12 +381,45 @@ def install(ws: Workspace, host: Host, layers: frozenset[Layer]) -> None:
     )
 
 
+def _is_non_symlink_regular(path: Path) -> tuple[bool, str | None]:
+    """Return (exists, error_reason) without following symlinks."""
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        return False, None
+    except OSError as error:
+        return True, f"{path} cannot be inspected: {error}"
+    if stat.S_ISLNK(st.st_mode):
+        return True, f"{path} is a symlink, so constare refuses to modify it"
+    if not stat.S_ISREG(st.st_mode):
+        return True, f"{path} is not a regular file"
+    return True, None
+
+
 def neutralise(ws: Workspace) -> str | None:
-    """Ensure replay user settings select `gemini-api-key` auth so no real credentials are needed."""
+    """Strip external MCP/auth overrides without following symlinks and select `gemini-api-key` auth."""
+    proj_settings_path = ws.project / PROJECT_SETTINGS
+    proj_exists, proj_err = _is_non_symlink_regular(proj_settings_path)
+    if proj_err is not None:
+        return proj_err
+    if proj_exists:
+        proj_settings = _load_json(proj_settings_path)
+        if proj_settings is None:
+            return f"{proj_settings_path} is not a JSON object"
+        changed = "mcpServers" in proj_settings
+        proj_settings.pop("mcpServers", None)
+        proj_sec = proj_settings.get("security")
+        if isinstance(proj_sec, dict) and isinstance(proj_sec.get("auth"), dict) and "selectedType" in proj_sec["auth"]:
+            proj_sec["auth"].pop("selectedType", None)
+            changed = True
+        if changed:
+            proj_settings_path.write_text(json.dumps(proj_settings, indent=2) + "\n", encoding="utf-8")
+
     user_settings_path = config_dir(ws) / USER_SETTINGS
-    if user_settings_path.exists():
-        if _check_regular(user_settings_path) is not True:
-            return f"{user_settings_path} is not a regular file"
+    user_exists, user_err = _is_non_symlink_regular(user_settings_path)
+    if user_err is not None:
+        return user_err
+    if user_exists:
         settings = _load_json(user_settings_path)
         if settings is None:
             return f"{user_settings_path} is not a JSON object"
@@ -391,6 +427,7 @@ def neutralise(ws: Workspace) -> str | None:
         config_dir(ws).mkdir(parents=True, exist_ok=True)
         settings = {}
 
+    settings.pop("mcpServers", None)
     security = settings.get("security")
     if not isinstance(security, dict):
         security = {}
@@ -412,7 +449,7 @@ class ReplayConfig:
 
 def read_replay_config(ws: Workspace) -> ReplayConfig:
     commands: list[str] = []
-    for path in (ws.project / PROJECT_SETTINGS, config_dir(ws) / USER_SETTINGS):
+    for path in (ws.project / PROJECT_SETTINGS, config_dir(ws) / USER_SETTINGS, system_settings_path()):
         if (settings := _load_json(path)) is not None:
             commands.extend(_hook_commands(settings))
     trusted = _load_json(config_dir(ws) / TRUSTED_FOLDERS)
