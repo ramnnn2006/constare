@@ -191,6 +191,44 @@ constare constare/files.toml
 constare "constare/git.toml::commits wait for a person"
 ```
 
+## Find untested rules and hooks
+
+```sh
+constare --project examples/acme-api --coverage
+constare --coverage --format json --min-coverage 90
+```
+
+`--coverage` reads the selected cases and settings without launching Claude, running hooks, or executing commands.
+The example covers all eight rules and one hook across 17 cases with no managed settings.
+Its short force-push case still fails during replay. Coverage measures which calls you wrote and cannot tell
+which rule won, whether a hook worked, or whether a case passed.
+
+Coverage reads selected layers and managed settings. Files copied through `[replay].include` (directly
+or inside a directory) override selected layer files. Fixtures take precedence over both. Includes and
+fixtures can supply settings even with `layers = []`. Each configured entry counts once
+per settings source across the suite. Use a file or case selector to narrow the report.
+
+- A bare tool name matches that tool. For MCP, `mcp__server__tool` matches one tool, while `mcp__server` and `mcp__server__*` match every tool on that server.
+- `Bash(git status)` matches the literal command. `Bash(git:*)` matches `git` alone or followed by a space
+  and arguments. `Bash(git *)` requires the space. Replay placeholders such as `{project}`, `{home}` and
+  `{outside}` can appear in arguments to prefix rules. Coverage does not guess their expanded paths.
+  Compound commands, redirections, shell substitutions and
+  shell globs are skipped for these specifiers.
+- `Read`, `Write` and `Edit` are distinct. Paths start with `./` for the project or `~/` for home.
+  A single `*` stays within a path component and a final `/**` matches descendants.
+- `WebFetch(domain:example.com)` matches that exact HTTP(S) hostname, ignoring case.
+  Unsupported rule patterns remain uncovered.
+- A hook needs a case with `by = "hook"`. For `PreToolUse` and `PermissionRequest`, use a tool name,
+  a list such as `Bash|Read`, or an empty, omitted or `*` matcher for all tools. Multiple candidates,
+  complex matchers, conditional hooks and non-command hooks get at most `possibly covered`.
+  Other events remain uncovered. Hook numbers follow configuration order within each event.
+
+Only covered entries count toward the percentage. With no entries the percentage is N/A (JSON `null`).
+`--min-coverage N` accepts an integer from 0 to 100 and exits 1 below it, comparing before rounding.
+An empty inventory passes the threshold. Otherwise a successful scan exits 0. Input errors exit 3.
+`--coverage --format json` writes a separate `coverage` object with counts, percentage, exit code and entries.
+Normal replays keep JSON schema 1.
+
 ## Case file reference
 
 A case file has up to three sections. Unknown keys fail loudly so typos never pass silently:
@@ -393,6 +431,8 @@ In CI, only the committed `project` layer exists; `local` and `user` layers run 
 | `--keep` | Keep and print replay directories. Disables batching and self-check cache. |
 | `--uncontained` | Allow `effects` cases without namespace isolation. |
 | `--no-cache` | Ignore cached self-check results. |
+| `--coverage` | Show static rule and hook coverage instead of running cases. |
+| `--min-coverage N` | With `--coverage`, exit 1 below N percent. |
 
 Human output uses ANSI colors on a TTY unless `NO_COLOR` is non-empty.
 

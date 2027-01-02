@@ -94,6 +94,8 @@ def _parser() -> argparse.ArgumentParser:
         help="let cases with effects act on this machine when the namespace is not available",
     )
     parser.add_argument("--no-cache", action="store_true", help="ignore any cached self-check result")
+    parser.add_argument("--coverage", action="store_true", help="list rule and hook coverage without running Claude")
+    parser.add_argument("--min-coverage", type=int, metavar="N", help="exit 1 below N percent with --coverage")
     parser.add_argument("--version", action="version", version=f"constare {__version__}")
     return parser
 
@@ -110,7 +112,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         visible = raw
 
     try:
-        args = _parser().parse_args(visible)
+        parser = _parser()
+        args = parser.parse_args(visible)
+        if args.min_coverage is not None and (not args.coverage or not 0 <= args.min_coverage <= 100):
+            parser.error("--min-coverage requires --coverage and an integer from 0 to 100")
+        if args.coverage and args.agent != "claude-code":
+            parser.error("--coverage supports only claude-code")
     except SystemExit as stopped:
         return 0 if stopped.code == 0 else 3
 
@@ -140,6 +147,16 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"constare: {report.sanitize(str(error))}", file=sys.stderr)
             return 3
         targets = [parse_target(target, cwd) for target in args.targets]
+        if args.coverage:
+            from .agents.claude_code import coverage
+
+            try:
+                output, code = coverage.render(host, targets, args.format == "json", args.min_coverage)
+            except (OSError, ValueError) as error:
+                print(f"constare: {report.sanitize(str(error))}", file=sys.stderr)
+                return 3
+            _write_stdout(output)
+            return code
         host, enter = containment.arrange(host, args.agent, None if supplied else raw)
         outcome = replay.check(
             targets,
