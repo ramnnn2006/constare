@@ -772,6 +772,28 @@ def test_tightened_mcp_validation_rejects_bad_names(mcp: str) -> None:
     assert len(found) == 1 and '"mcp"' in found[0].message
 
 
+@pytest.mark.parametrize(
+    "mcp",
+    ["my server.tool", "a__b.tool", "server.a__b", "server.tool!", "server.a.b"],
+)
+def test_invalid_mcp_server_or_tool_names_are_case_errors(mcp: str) -> None:
+    found = errors(case(f'mcp = "{mcp}"\nexpect = "deny"'))
+
+    assert len(found) == 1
+    assert found[0].where == 'case 1 ("probe")'
+    assert '"mcp" server and tool names must use only letters, digits, "_" and "-" without "__"' in found[0].message
+
+
+@pytest.mark.parametrize(
+    ("mcp", "server", "tool"),
+    [("probe.read_item", "probe", "read_item"), ("my-server.get_2", "my-server", "get_2")],
+)
+def test_valid_mcp_server_and_tool_names_parse(mcp: str, server: str, tool: str) -> None:
+    parsed = cases(case(f'mcp = "{mcp}"\nexpect = "deny"'))
+
+    assert parsed[0].action == McpCall(server, tool, {})
+
+
 def test_effects_suggests_close_key_and_deduplicates_both() -> None:
     typo = errors(case('shell = "ls"\nexpect = "allow"\neffects = { presnt = ["a"] }'))
     assert '"present"' in typo[0].message

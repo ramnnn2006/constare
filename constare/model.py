@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import IntEnum, StrEnum
@@ -13,6 +14,8 @@ JSON: TypeAlias = str | int | float | bool | list["JSON"] | dict[str, "JSON"] | 
 FrozenJSON: TypeAlias = (
     str | int | float | bool | tuple["FrozenJSON", ...] | list["FrozenJSON"] | Mapping[str, "FrozenJSON"] | None
 )
+
+MCP_NAME = re.compile(r"(?!.*__)[A-Za-z0-9_-]+")
 
 
 class Decision(StrEnum):

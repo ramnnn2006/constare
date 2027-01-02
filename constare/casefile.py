@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 from .model import (
     ACTIONS,
     JSON,
+    MCP_NAME,
     ROOT_PREFIX,
     Action,
     ActionKind,
@@ -531,6 +532,11 @@ def _parse_action(kind: ActionKind, entry: str, content: str, arguments: Mapping
                 return (
                     '"mcp" server and tool names cannot have leading or trailing whitespace; '
                     f'found "{_one_line(entry)}"'
+                )
+            if not (MCP_NAME.fullmatch(server) and MCP_NAME.fullmatch(tool)):
+                return (
+                    '"mcp" server and tool names must use only letters, digits, "_" and "-" '
+                    f'without "__"; found "{_one_line(entry)}"'
                 )
             return McpCall(server, tool, arguments)
         case "read" | "write" | "edit":
