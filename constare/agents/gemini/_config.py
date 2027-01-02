@@ -102,7 +102,9 @@ def _strip_jsonc_comments(text: str) -> str:
             i += 2
             while i + 1 < n and not (text[i] == "*" and text[i + 1] == "/"):
                 i += 1
-            i += 2 if i + 1 < n else 1
+            if i + 1 >= n:
+                raise ValueError("unterminated block comment")
+            i += 2
         else:
             out.append(ch)
             i += 1
@@ -253,7 +255,7 @@ def _validate_policy_dir(directory: Path, label: str, err: Any) -> None:
                 err(f"{label}/{entry.name} is not valid TOML: {error}")
 
 
-def _scan_tree(directory: Path) -> tuple[int, Path | None, bool]:
+def _scan_tree(directory: Path, *, skip_files: frozenset[str] = frozenset()) -> tuple[int, Path | None, bool]:
     if not directory.exists():
         return 0, None, False
     if not directory.is_dir():
@@ -266,6 +268,8 @@ def _scan_tree(directory: Path) -> tuple[int, Path | None, bool]:
             if os.path.islink(p):
                 return total, p, True
         for f in files:
+            if f in skip_files:
+                continue
             p = root_path / f
             state = _check_regular(p)
             if state is not True:
@@ -368,13 +372,13 @@ def inspect(host: Host, replay: ReplaySettings, cases: Sequence[Case]) -> tuple[
         note(f"system policies in {system_policies_dir()} also apply to the agent")
 
     megabytes = MAX_COPY_BYTES // (1024 * 1024)
-    for layer, directory, label in (
-        (Layer.PROJECT, host.project / PROJECT_CONFIG_DIR, f"{PROJECT_CONFIG_DIR}/"),
-        (Layer.USER, user / USER_POLICIES_DIR, f"{_shown(user / USER_POLICIES_DIR, host)}/"),
+    for layer, directory, skip_files, label in (
+        (Layer.PROJECT, host.project / PROJECT_CONFIG_DIR, frozenset({".env"}), f"{PROJECT_CONFIG_DIR}/"),
+        (Layer.USER, user / USER_POLICIES_DIR, frozenset(), f"{_shown(user / USER_POLICIES_DIR, host)}/"),
     ):
         if layer not in replay.layers:
             continue
-        size, unusual, is_dir = _scan_tree(directory)
+        size, unusual, is_dir = _scan_tree(directory, skip_files=skip_files)
         if unusual is not None:
             reason = "is a symlink" if is_dir else "is not a regular file"
             err(f"{_shown(unusual, host)} {reason}, so it cannot be copied into the replay")

@@ -59,15 +59,15 @@ def _brief(text: str) -> str:
 def _matches_scripted_shell(recorded: str, expected: str) -> bool:
     if recorded == expected:
         return True
-    lines = [ln.strip() for ln in recorded.splitlines() if ln.strip()]
+    lines = recorded.splitlines()
     if (
         len(lines) >= 7
-        and lines[0].startswith("_bgpids_file=")
-        and lines[1] == "("
-        and lines[2].startswith("trap ")
-        and lines[-3:] == [")", "__code=$?", "exit $__code"]
+        and lines[0].strip().startswith("_bgpids_file=")
+        and lines[1].strip() == "("
+        and lines[2].strip().startswith("trap ")
+        and [ln.strip() for ln in lines[-3:]] == [")", "__code=$?", "exit $__code"]
     ):
-        return "\n".join(lines[3:-3]) == expected.strip()
+        return "\n".join(lines[3:-3]).strip() == expected.strip()
     return False
 
 

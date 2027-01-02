@@ -477,9 +477,18 @@ def test_jsonc_readonly_env_and_held_other(tmp_path: Path) -> None:
 
     from constare.agents.gemini._config import parse_json
 
-    # 1. JSONC comments outside strings are stripped, inside strings preserved
+    # 1. JSONC comments outside strings are stripped, inside strings preserved, unterminated /* rejected
     parsed = parse_json('// line\n{"a": "http://example.com/*keep*/", /* block */ "b": 1}\n')
     assert parsed == {"a": "http://example.com/*keep*/", "b": 1}
+    assert parse_json('/* unterminated\n{"a": 1}\n') is None
+
+    # 1b. Multiline indented shell command inside Gemini wrapper matches _matches_scripted_shell
+    from constare.agents.gemini._signals import _matches_scripted_shell
+
+    inner = "cat <<'EOF'\n  indented\n\n  line\nEOF"
+    wrapped = f"_bgpids_file=/tmp/x/bgpids.tmp\n(\ntrap 'jobs -p' EXIT\n{inner}\n)\n__code=$?\nexit $__code"
+    assert _matches_scripted_shell(wrapped, inner)
+    assert not _matches_scripted_shell(wrapped, "cat <<'EOF'\nindented\nline\nEOF")
 
     # 2. Read-only project settings and .env exclusion
     host = _host(tmp_path)
