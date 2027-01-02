@@ -40,3 +40,28 @@ def agent_host(tmp_path: Path, agent_binary: Path) -> Host:
 def agent_ws(agent_host: Host) -> Iterator[Workspace]:
     with Runs(agent_host, keep=False) as runs:
         yield runs.new("agent-test")
+
+
+@pytest.fixture(scope="session")
+def gemini_binary() -> Path:
+    """The gemini binary on PATH, resolved once. Tests that need it are skipped without it."""
+    found = shutil.which("gemini")
+    if found is None:
+        pytest.skip("the gemini binary is not on PATH")
+    return Path(found).resolve()
+
+
+@pytest.fixture
+def gemini_host(tmp_path: Path, gemini_binary: Path) -> Host:
+    _ = gemini_binary
+    project, home = tmp_path / "project", tmp_path / "home"
+    project.mkdir()
+    home.mkdir()
+    cache = os.environ.get("XDG_CACHE_HOME", "")
+    return Host(project=project, home=home, env={"XDG_CACHE_HOME": cache} if cache else {}, path=os.environ["PATH"])
+
+
+@pytest.fixture
+def gemini_ws(gemini_host: Host) -> Iterator[Workspace]:
+    with Runs(gemini_host, keep=False) as runs:
+        yield runs.new("gemini-agent-test")

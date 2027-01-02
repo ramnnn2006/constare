@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added the `gemini` real-binary adapter (`constare --agent gemini`) with loopback `streamGenerateContent` replay, `PATH` `bash` gate, policy/hook/mode self-checks, and `BeforeTool` hook support.
 - Printed a one-line note on stderr when `--quiet` is used with `--format json`.
 - Restricted `--jobs` to positive integers written with ASCII digits.
 - Documented the default for `-j` / `--jobs` in `--help` output (CPU count, capped at 8).

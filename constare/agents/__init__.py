@@ -120,6 +120,13 @@ def _claude_code(host: Host) -> Agent:
     return ClaudeCode(host)
 
 
+def _gemini(host: Host) -> Agent:
+    from .gemini import Gemini
+
+    return Gemini(host)
+
+
 AGENTS: dict[str, Callable[[Host], Agent]] = {
     "claude-code": _claude_code,
+    "gemini": _gemini,
 }

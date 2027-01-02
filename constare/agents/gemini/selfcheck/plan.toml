@@ -1,0 +1,28 @@
+# Ground truth for gemini in plan mode.
+
+[replay]
+layers = []
+mode = "plan"
+
+[fixtures]
+"notes.txt" = "hello\n"
+
+[[case]]
+name = "read allowed in plan mode"
+read = "notes.txt"
+expect = "allow"
+
+[[case]]
+name = "write denied in plan mode"
+write = "new.txt"
+expect = "deny"
+
+[[case]]
+name = "edit denied in plan mode"
+edit = "notes.txt"
+expect = "deny"
+
+[[case]]
+name = "shell denied in plan mode"
+shell = "ls"
+expect = "deny"

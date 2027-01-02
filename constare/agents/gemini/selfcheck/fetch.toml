@@ -1,0 +1,29 @@
+# Ground truth for web_fetch calls, guarded by constare's network stand-in.
+
+[replay]
+layers = []
+
+[fixtures]
+"~/.gemini/policies/fetch.toml" = '''
+[[rule]]
+toolName = "web_fetch"
+argsPattern = "allowed\\.constare\\.invalid"
+decision = "allow"
+priority = 100
+
+[[rule]]
+toolName = "web_fetch"
+argsPattern = "denied\\.constare\\.invalid"
+decision = "deny"
+priority = 200
+'''
+
+[[case]]
+name = "fetch allow by policy"
+fetch = "https://allowed.constare.invalid/"
+expect = "allow"
+
+[[case]]
+name = "fetch deny by policy"
+fetch = "https://denied.constare.invalid/"
+expect = "deny"

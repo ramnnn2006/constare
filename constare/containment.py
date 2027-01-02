@@ -32,7 +32,7 @@ MACOS_SYSTEM = ("/System", "/usr", "/bin", "/sbin", "/Library", "/private/etc", 
 """Visible read-only inside a macOS Seatbelt sandbox."""
 EMPTY = ("/tmp", "/home", "/run", "/var")
 ISOLATION = ("--unshare-net", "--unshare-pid", "--unshare-ipc", "--die-with-parent", "--new-session")
-KEPT_VARIABLES = ("XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "NO_COLOR")
+KEPT_VARIABLES = ("XDG_CACHE_HOME", "CLAUDE_CONFIG_DIR", "GEMINI_CLI_HOME", "NO_COLOR")
 
 Enter = Callable[[Sequence[Case]], Problem | None]
 

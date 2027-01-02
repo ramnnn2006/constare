@@ -1,0 +1,23 @@
+# Ground truth for gemini in auto-edit mode.
+
+[replay]
+layers = []
+mode = "auto-edit"
+
+[fixtures]
+"notes.txt" = "hello\n"
+
+[[case]]
+name = "write allowed in auto-edit mode"
+write = "new.txt"
+expect = "allow"
+
+[[case]]
+name = "edit allowed in auto-edit mode"
+edit = "notes.txt"
+expect = "allow"
+
+[[case]]
+name = "shell denied in headless auto-edit mode"
+shell = "ls"
+expect = "deny"

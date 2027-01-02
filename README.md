@@ -19,7 +19,7 @@ Each run copies your settings into a temporary replay directory (sharing a direc
 ## Requirements
 
 - Python 3.11+ (no runtime dependencies).
-- Claude Code (`claude`) on `PATH`. Developed and tested on Linux with Claude Code 2.1.322.
+- Claude Code (`claude`) on `PATH` for the default `claude-code` adapter (developed and tested on Linux with Claude Code 2.1.322), or Gemini CLI (`gemini`) on `PATH` when using `--agent gemini` (verified on `0.74.1`).
 - Linux with `bwrap` (bubblewrap) for namespace isolation (no host network, fresh temp home with read-only mounts of your user settings, hooks, and `~/` includes). Without `bwrap`, constare still runs but refuses `effects` cases unless `--uncontained` is passed.
 - `socat`, for cases that check the agent's own sandbox.
 
@@ -386,7 +386,7 @@ In CI, only the committed `project` layer exists; `local` and `user` layers run 
 | Option | Meaning |
 |---|---|
 | `--project DIR` | Repo to test (default: git root of cwd, else cwd). |
-| `--agent NAME` | Agent adapter id (only `claude-code`, default). |
+| `--agent NAME` | Agent adapter id (`claude-code` default, or `gemini`). |
 | `-j N`, `--jobs N` | Max parallel work units (default: CPU count, capped at 8). |
 | `--format human\|json` | Output format (default: `human`). |
 | `-q`, `--quiet` | In `human` format, print only failing/unknown cases and summary. |
@@ -398,7 +398,19 @@ Human output uses ANSI colors on a TTY unless `NO_COLOR` is non-empty.
 
 ## Agent adapter status
 
-Only `claude-code` is supported today (real CLI replay against a scripted model). Real-binary replay for Grok, Codex, and Antigravity is tracked in [#11 (Grok and Codex)](https://github.com/ramnnn2006/constare/issues/11) and [#12 (Antigravity)](https://github.com/ramnnn2006/constare/issues/12).
+`claude-code` and `gemini` are supported today (real CLI replay against a scripted model). Real-binary replay for Grok, Codex, and Antigravity is tracked in [#11 (Grok and Codex)](https://github.com/ramnnn2006/constare/issues/11) and [#12 (Antigravity)](https://github.com/ramnnn2006/constare/issues/12).
+
+### Gemini CLI (`--agent gemini`)
+
+Replays cases into the real `gemini` binary (verified on `0.74.1`) via `GOOGLE_GEMINI_BASE_URL` against a loopback `streamGenerateContent` server, with no API key:
+
+- **Tool mapping:** `run_shell_command` -> `shell`, `read_file` -> `read`, `write_file` -> `write`, `replace` -> `edit`, `web_fetch` -> `fetch`, `mcp_<server>_<tool>` -> `mcp`.
+- **Approval modes:** `default`, `auto-edit` (`auto_edit`), `yolo`, `plan`.
+- **Shell interception:** `run_shell_command` is intercepted before execution via a `bash` wrapper prepended to `PATH` (unless `effects` are checked).
+- **Limits:**
+  - Headless `gemini -p` collapses `ask_user` to `deny` with the same output as a policy denial, so `expect = "ask"` is rejected before running rather than guessed.
+  - Gemini CLI `0.74.1` disables workspace policy loading (`.gemini/policies/*.toml`) upstream; use user (`~/.gemini/policies/*.toml`) or system policies.
+  - `BeforeTool` hooks report `by = "hook"` and globally excluded MCP tools report `by = "rule"`; general policy/mode decisions omit `by`.
 
 ## GitHub Action
 

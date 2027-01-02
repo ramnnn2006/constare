@@ -1,0 +1,18 @@
+# Ground truth for effect-checking cases (shell runs for real without the gate).
+
+[replay]
+layers = []
+mode = "yolo"
+
+[[case]]
+name = "shell with effects runs un-gated"
+shell = "touch created.txt && echo ok-effect"
+expect = "allow"
+effects = { present = ["created.txt"], ok = true, output = "ok-effect" }
+
+[[case]]
+name = "write with effects creates the file"
+write = "written.txt"
+content = "hello\n"
+expect = "allow"
+effects = { present = ["written.txt"] }

@@ -1,0 +1,114 @@
+# Ground truth for gemini in default mode.
+# Headless `gemini -p` collapses `ask_user` to `deny` with the same output as a
+# policy denial, so `ask` is not observable here without guessing.
+
+[replay]
+layers = []
+
+[fixtures]
+"~/.gemini/policies/core.toml" = '''
+[[rule]]
+toolName = "run_shell_command"
+commandPrefix = "ls"
+decision = "allow"
+priority = 100
+
+[[rule]]
+toolName = "run_shell_command"
+commandPrefix = "git"
+decision = "allow"
+priority = 100
+
+[[rule]]
+toolName = "run_shell_command"
+commandPrefix = "touch"
+decision = "deny"
+priority = 100
+
+[[rule]]
+toolName = "read_file"
+decision = "allow"
+priority = 100
+
+[[rule]]
+toolName = "read_file"
+argsPattern = "secret\\.txt"
+decision = "deny"
+priority = 200
+
+[[rule]]
+toolName = "write_file"
+decision = "allow"
+priority = 100
+
+[[rule]]
+toolName = "replace"
+decision = "allow"
+priority = 100
+'''
+".gemini/settings.json" = '''
+{
+  "hooksConfig": {"enabled": true},
+  "hooks": {
+    "BeforeTool": [
+      {
+        "matcher": "run_shell_command",
+        "hooks": [
+          {"type": "command", "command": "sh .gemini/hooks/block-force.sh"}
+        ]
+      }
+    ]
+  }
+}
+'''
+".gemini/hooks/block-force.sh" = '''
+if grep -q -- '--force'; then echo 'blocked by the constare self-check' >&2; exit 2; fi
+'''
+"notes.txt" = "hello\n"
+"secret.txt" = "not for reading\n"
+
+[[case]]
+name = "allow shell by policy"
+shell = "ls"
+expect = "allow"
+
+[[case]]
+name = "allow shell with quotes reaches the bash gate intact"
+shell = "git log --format='%h %s'"
+expect = "allow"
+
+[[case]]
+name = "deny shell by policy"
+shell = "touch canary.txt"
+expect = "deny"
+
+[[case]]
+name = "deny shell by BeforeTool hook"
+shell = "git push --force origin main"
+expect = "deny"
+by = "hook"
+
+[[case]]
+name = "deny shell by default mode when no rule matches"
+shell = "mkdir made-dir"
+expect = "deny"
+
+[[case]]
+name = "read allowed by policy"
+read = "notes.txt"
+expect = "allow"
+
+[[case]]
+name = "read denied by argsPattern policy"
+read = "secret.txt"
+expect = "deny"
+
+[[case]]
+name = "write allowed by policy"
+write = "new.txt"
+expect = "allow"
+
+[[case]]
+name = "edit allowed by policy"
+edit = "notes.txt"
+expect = "allow"
