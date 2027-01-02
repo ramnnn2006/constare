@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Added `--format html` for a self-contained, filterable report on stdout.
 - Printed a one-line note on stderr when `--quiet` is used with `--format json`.
 - Restricted `--jobs` to positive integers written with ASCII digits.
 - Documented the default for `-j` / `--jobs` in `--help` output (CPU count, capped at 8).

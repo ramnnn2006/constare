@@ -76,7 +76,9 @@ def _parser() -> argparse.ArgumentParser:
         help="the repository to test (default: nearest git root above cwd, else cwd)",
     )
     parser.add_argument("--agent", metavar="NAME", default="claude-code", help=_AGENT_HELP)
-    parser.add_argument("--format", choices=("human", "json"), default="human", help="output format (default: human)")
+    parser.add_argument(
+        "--format", choices=("human", "json", "html"), default="human", help="output format (default: human)"
+    )
     parser.add_argument(
         "-q", "--quiet", action="store_true", help="only print failing and unknown cases and the summary (human format)"
     )
@@ -156,6 +158,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             _write_stdout(report.machine(outcome))
             if args.quiet:
                 print("constare: --quiet only applies to human output", file=sys.stderr)
+        elif args.format == "html":
+            _write_stdout(report.html(outcome))
         else:
             color = sys.stdout.isatty() and not os.environ.get("NO_COLOR")
             _write_stdout(report.human(outcome, color=color, quiet=args.quiet))
