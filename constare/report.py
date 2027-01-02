@@ -259,10 +259,27 @@ def _html_case(verdict: Verdict) -> str:
     else:
         observed = _with_by(verdict.reading.decision, verdict.reading.by)
         rows = [*_detail_head(verdict.case), _row("observed", observed)]
+        expect = verdict.case.expect
+        if isinstance(expect, ExpectAllow) and expect.effects is not None:
+            effects = expect.effects
+            rows.extend(_row("effect", f"present {path}") for path in effects.present)
+            rows.extend(_row("effect", f"absent {path}") for path in effects.absent)
+            if effects.ok is not None:
+                rows.append(_row("effect", f"ok {str(effects.ok).lower()}"))
+            if effects.output is not None:
+                rows.append(_row("effect", f"output includes {effects.output}"))
+        rows.extend(_said(verdict.reading))
     details = "\n".join(escape(row.removeprefix(INDENT)) for row in rows)
+    # Keep the compact summary readable, but retain every field exported by JSON.
+    # Escape each line separately so the indented data stays copyable.
+    case_data = "\n".join(
+        _html_text(line) for line in json.dumps(_case_entry(verdict), indent=2, allow_nan=False).split("\n")
+    )
     return (
         f'<article class="{status}"><h3>{status.upper()} · {_html_text(verdict.case.name)}</h3>'
-        f"<pre>{details}</pre></article>"
+        f"<pre>{details}</pre>"
+        '<details><summary>All case details (JSON)</summary>'
+        f'<pre class="case-data">{case_data}</pre></details></article>'
     )
 
 

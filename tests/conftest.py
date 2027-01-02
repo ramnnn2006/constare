@@ -21,13 +21,14 @@ def agent_binary() -> Path:
 
 
 @pytest.fixture
-def agent_host(tmp_path: Path) -> Host:
+def agent_host(tmp_path: Path, agent_binary: Path) -> Host:
     """A developer's machine for tests that start the agent.
 
     Replays go to `$XDG_CACHE_HOME/constare/runs` when `XDG_CACHE_HOME` is an
     absolute path; when unset (so `env={}`) or relative, `runs_dir()` routes
     replays to `tmp_path/home/.cache/constare/runs`.
     """
+    _ = agent_binary
     project, home = tmp_path / "project", tmp_path / "home"
     project.mkdir()
     home.mkdir()

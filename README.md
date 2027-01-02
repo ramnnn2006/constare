@@ -253,7 +253,7 @@ Compatible non-effects cases from the same file share a replay directory and age
 - `env` and `apiKeyHelper` in settings are ignored and noted so they cannot redirect a replay to a real model. Hooks run without those variables.
 - Without `mode`, constare omits the mode flag so the agent uses `permissions.defaultMode` (local > project > user, fixtures before host files; managed is not inspected). Explicit `mode` overrides and is noted. If the agent reports a different starting mode, the case is `unknown` (`config-ignored`).
 - Real MCP servers never start. `mcp` cases get a no-op stand-in offering the tool; if the agent removes it, constare reports `deny` by `rule`. Server and tool names allow letters, digits, `_`, and `-`.
-- Managed settings still apply and are noted. constare aborts if they are unreadable, not a JSON object, or set `env`/`apiKeyHelper`.
+- Managed settings still apply and are noted. constare aborts if they are unreadable, not a JSON object, have `permissions`, its `allow`, `ask` or `deny` lists, or `hooks` of the wrong type, or set `env`/`apiKeyHelper`.
 
 ## What runs and what does not
 
@@ -374,7 +374,7 @@ In CI, only the committed `project` layer exists; `local` and `user` layers run 
 
 ## Offline HTML report
 
-Run `constare --format html > report.html` and open the file in a browser. The report groups cases by file and includes a checkbox to show only failures and unknowns. It works offline without scripts or external resources. Exit codes stay the same, so configure CI to upload the file even when a check fails. Review the report for private paths, commands and agent output before sharing it.
+Run `constare --format html > report.html` and open the file in a browser. When cases are judged, the report groups them by file and includes a checkbox to show only failures and unknowns. Expand a case card to see all its JSON details. It works offline without scripts or external resources. Exit codes stay the same, so configure CI to upload the file even when a check fails. Review the report for private paths, commands and agent output before sharing it.
 
 ## JSON output
 

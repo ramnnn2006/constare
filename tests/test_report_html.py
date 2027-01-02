@@ -1,4 +1,6 @@
 import json
+import re
+from html import unescape
 from pathlib import Path, PurePosixPath
 from unittest.mock import patch
 
@@ -11,6 +13,7 @@ from constare.model import (
     Decision,
     Failed,
     HookRun,
+    Mechanism,
     Mismatch,
     Note,
     NotRun,
@@ -19,6 +22,7 @@ from constare.model import (
     Report,
     Seen,
     SelfCheck,
+    ToolResult,
     Unknown,
     Unseen,
     UnseenReason,
@@ -60,6 +64,60 @@ def test_html_escapes_and_groups_cases_with_the_json_counts() -> None:
         assert page.count(f'<article class="{status}">') == data["summary"][status]
     assert 'type="checkbox"' in page and "prefers-color-scheme" in page
     assert "src=" not in page and "href=" not in page
+
+
+def test_html_preserves_complete_case_details() -> None:
+    cases = parse_file(
+        '[[case]]\nname = "write"\nwrite = "dist/out.txt"\ncontent = "<original payload>"\nexpect = "allow"\n'
+        'effects = { present = ["dist/out.txt"], absent = ["~/leak.txt"], ok = true, output = "ready" }\n'
+        '[[case]]\nname = "MCP"\nmcp = "tracker.search"\ninput = { query = "MCP <input>" }\nexpect = "allow"',
+        PurePosixPath("constare/details.toml"),
+    )
+    assert isinstance(cases, tuple)
+    write_case, mcp_case = cases
+    passed = Seen(
+        Decision.ALLOW, Mechanism.RULE, "Passed <agent>", (HookRun("echo & ready", 0),), ToolResult(True, "ready")
+    )
+    failed = Seen(Decision.ALLOW, Mechanism.RULE, None, (), ToolResult(False, "disk full\x1b"))
+    unknown = Unseen(UnseenReason.TIMEOUT, "timeout <5>")
+    outcome = Report(
+        "1.0",
+        AgentInfo("agent", "2", Path("agent")),
+        Path("demo"),
+        SelfCheck(1, ()),
+        (),
+        (
+            Passed(write_case, passed, 0.1),
+            Failed(write_case, failed, (Mismatch("ok", "true", "false"),), 0.2),
+            Unknown(mcp_case, unknown, unknown.reason, unknown.detail, 0.3),
+        ),
+        0.6,
+    )
+    page = html(outcome)
+    blocks = re.findall(r'<pre class="case-data">(.*?)</pre>', page, re.DOTALL)
+    assert [json.loads(unescape(block)) for block in blocks] == json.loads(machine(outcome))["cases"]
+    summary = page.split('<article class="passed">', 1)[1].split("<details>", 1)[0]
+    for detail in (
+        "present dist/out.txt",
+        "absent ~/leak.txt",
+        "ok true",
+        "output includes ready",
+        "Passed &lt;agent&gt;",
+        "echo &amp; ready exited 0",
+    ):
+        assert detail in summary
+    assert "&lt;original payload&gt;" in page and "&lt;input&gt;" in page and "disk full" in page
+    assert "<original payload>" not in page and "<input>" not in page
+    assert "\x1b" not in page
+
+    failures = (outcome.verdicts[1], outcome.verdicts[2])
+    assert isinstance(failures[0], Failed) and isinstance(failures[1], Unknown)
+    not_run = NotRun("1.0", outcome.agent, Path("demo"), (), SelfCheck(2, failures))
+    not_run_page = html(not_run)
+    failure_blocks = re.findall(r'<pre class="case-data">(.*?)</pre>', not_run_page, re.DOTALL)
+    expected_failures = json.loads(machine(not_run))["selfcheck"]["failures"]
+    assert [json.loads(unescape(block)) for block in failure_blocks] == expected_failures
+    assert "<input" not in not_run_page
 
 
 def test_html_not_run_keeps_problems_separate() -> None:

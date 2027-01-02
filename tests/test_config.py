@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import stat
 from collections.abc import Iterator
 from pathlib import Path
@@ -340,6 +341,183 @@ def test_settings_that_are_not_a_json_object_stop_the_run(machine: Host, text: s
 
     assert len(problems) == 1
     assert ".claude/settings.json" in problems[0].text
+
+
+def inspected_from(
+    source: str, text: str, machine: Host, monkeypatch: pytest.MonkeyPatch
+) -> tuple[str, list[Problem], list[Note]]:
+    """Inspect `text` as the settings of one source; also return the name a problem gives that source."""
+    if source == "fixture":
+        fixture = f'[replay]\nlayers = []\n[fixtures]\n".claude/settings.json" = {literal(text)}\n'
+        return 'the fixture ".claude/settings.json"', *inspected(machine, fixture + ONE_CASE)
+    if source == "managed":
+        managed = write(machine.project.parent, "managed-settings.json", text)
+        monkeypatch.setattr(_config, "MANAGED_SETTINGS", managed)
+        return str(managed), *inspected(machine, "[replay]\nlayers = []\n" + ONE_CASE)
+    root, rel, shown = {
+        "project": (machine.project, ".claude/settings.json", ".claude/settings.json"),
+        "local": (machine.project, ".claude/settings.local.json", ".claude/settings.local.json"),
+        "user": (machine.home, ".claude/settings.json", "~/.claude/settings.json"),
+    }[source]
+    write(root, rel, text)
+    return shown, *inspected(machine, f'[replay]\nlayers = ["{source}"]\n' + ONE_CASE)
+
+
+SETTINGS_SOURCES = ["project", "local", "user", "fixture", "managed"]
+
+
+@pytest.mark.parametrize("source", SETTINGS_SOURCES)
+@pytest.mark.parametrize(
+    ("text", "key", "wanted"),
+    [
+        ('{"permissions": []}', "permissions", "a JSON object"),
+        ('{"permissions": null}', "permissions", "a JSON object"),
+        ('{"permissions": {"allow": [1, 2]}}', "permissions.allow", "a list of strings"),
+        ('{"permissions": {"ask": {"Read(a)": true}}}', "permissions.ask", "a list of strings"),
+        ('{"permissions": {"deny": "Read(a)"}}', "permissions.deny", "a list of strings"),
+        ('{"permissions": {"deny": ["Read(a)", null]}}', "permissions.deny", "a list of strings"),
+        ('{"permissions": {"allow": null}}', "permissions.allow", "a list of strings"),
+        ('{"hooks": []}', "hooks", "a JSON object"),
+        ('{"hooks": null}', "hooks", "a JSON object"),
+    ],
+)
+def test_settings_whose_permissions_or_hooks_have_the_wrong_type_stop_the_run(
+    machine: Host, monkeypatch: pytest.MonkeyPatch, source: str, text: str, key: str, wanted: str
+) -> None:
+    shown, problems, _ = inspected_from(source, text, machine, monkeypatch)
+
+    assert [problem.where for problem in problems] == ["constare/cases.toml"]
+    assert problems[0].text.startswith(f"{shown} sets {key} to something other than {wanted},")
+
+
+def test_every_key_with_the_wrong_type_is_reported(machine: Host) -> None:
+    write(machine.project, ".claude/settings.json", settings(permissions={"allow": "Read(a)", "deny": [1]}, hooks=[]))
+
+    problems, _ = inspected(machine)
+
+    assert [problem.text.split(" to ")[0] for problem in problems] == [
+        ".claude/settings.json sets permissions.allow",
+        ".claude/settings.json sets permissions.deny",
+        ".claude/settings.json sets hooks",
+    ]
+
+
+@pytest.mark.parametrize("source", SETTINGS_SOURCES)
+@pytest.mark.parametrize(
+    "text",
+    [
+        "{}",
+        '{"permissions": {}, "hooks": {}}',
+        '{"permissions": {"allow": [], "ask": [], "deny": []}}',
+        '{"permissions": {"allow": ["Read(a)"], "ask": ["Read(b)"], "deny": ["Read(c)", "Read(d)"]}}',
+        settings(hooks=hooks("exit 0")),
+    ],
+)
+def test_settings_whose_permissions_and_hooks_have_the_right_type_or_are_missing_are_fine(
+    machine: Host, monkeypatch: pytest.MonkeyPatch, source: str, text: str
+) -> None:
+    shown, problems, notes = inspected_from(source, text, machine, monkeypatch)
+
+    assert problems == []
+    assert [note.text for note in notes] == (
+        [f"managed settings in {shown} also apply to the agent"] if source == "managed" else []
+    )
+
+
+DENY_IS_A_NUMBER = settings(permissions={"deny": 3})
+
+
+def deny_problem(shown: str) -> str:
+    return (f"{shown} sets permissions.deny to something other than a list of strings, "
+            "so constare cannot tell which rules apply")
+
+
+@pytest.mark.parametrize(
+    ("include", "shown"),
+    [
+        (".claude/settings.json", [".claude/settings.json"]),
+        (".claude/settings.local.json", [".claude/settings.local.json"]),
+        (".claude", [".claude/settings.json", ".claude/settings.local.json"]),
+        ("~/.claude/settings.json", ["~/.claude/settings.json"]),
+        ("~/.claude", ["~/.claude/settings.json"]),
+    ],
+)
+def test_included_settings_with_the_wrong_type_stop_the_run(machine: Host, include: str, shown: list[str]) -> None:
+    write(machine.project, ".claude/settings.json", DENY_IS_A_NUMBER)
+    write(machine.project, ".claude/settings.local.json", DENY_IS_A_NUMBER)
+    write(machine.home, ".claude/settings.json", DENY_IS_A_NUMBER)
+
+    problems, _ = inspected(machine, f'[replay]\nlayers = []\ninclude = ["{include}"]\n' + ONE_CASE)
+
+    assert [problem.text for problem in problems] == [deny_problem(name) for name in shown]
+
+
+@pytest.mark.parametrize("text", ["{not json", "[]", '"settings"'])
+def test_included_settings_that_are_not_a_json_object_stop_the_run(machine: Host, text: str) -> None:
+    write(machine.project, ".claude/settings.json", text)
+
+    problems, _ = inspected(machine, '[replay]\nlayers = []\ninclude = [".claude/settings.json"]\n' + ONE_CASE)
+
+    assert [problem.text for problem in problems] == [
+        ".claude/settings.json is not a JSON object, so constare cannot tell what a replay would load from it"
+    ]
+
+
+def test_a_fixture_that_replaces_included_settings_is_checked_instead_of_them(machine: Host) -> None:
+    write(machine.project, ".claude/settings.json", DENY_IS_A_NUMBER)
+    replay = '[replay]\nlayers = []\ninclude = [".claude/settings.json"]\n'
+    fixture = '[fixtures]\n".claude/settings.json" = \'{"permissions": {"deny": ["Read(a)"]}}\'\n'
+
+    problems, _ = inspected(machine, replay + fixture + ONE_CASE)
+
+    assert problems == []
+
+
+def test_included_settings_that_a_layer_already_loads_are_reported_once(machine: Host) -> None:
+    write(machine.project, ".claude/settings.json", DENY_IS_A_NUMBER)
+
+    problems, _ = inspected(
+        machine, '[replay]\nlayers = ["project"]\ninclude = [".claude/settings.json"]\n' + ONE_CASE
+    )
+
+    assert [problem.text for problem in problems] == [deny_problem(".claude/settings.json")]
+
+
+def test_included_home_settings_are_checked_when_the_user_layer_lives_elsewhere(tmp_path: Path) -> None:
+    """Includes are copied after layers, so the included file is the one the replay loads."""
+    elsewhere = tmp_path / "elsewhere"
+    machine = host(tmp_path, env={"XDG_CACHE_HOME": str(tmp_path / "cache"), "CLAUDE_CONFIG_DIR": str(elsewhere)})
+    write(elsewhere, "settings.json", settings(permissions={"deny": ["Read(a)"]}))
+    write(machine.home, ".claude/settings.json", DENY_IS_A_NUMBER)
+
+    problems, _ = inspected(
+        machine, '[replay]\nlayers = ["user"]\ninclude = ["~/.claude/settings.json"]\n' + ONE_CASE
+    )
+
+    assert [problem.text for problem in problems] == [deny_problem("~/.claude/settings.json")]
+
+
+def test_an_included_settings_path_that_is_a_pipe_is_not_read(machine: Host) -> None:
+    """Reading a pipe with no writer blocks forever; `plan` is what reports it."""
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("mkfifo not available")
+    if not hasattr(signal, "alarm"):
+        pytest.skip("signal.alarm not available")
+    (machine.project / ".claude").mkdir()
+    os.mkfifo(machine.project / ".claude/settings.json")
+
+    def too_slow(signum: int, frame: object) -> None:
+        pytest.fail("inspect() blocked reading a pipe")
+
+    previous = signal.signal(signal.SIGALRM, too_slow)
+    signal.alarm(5)
+    try:
+        problems, _ = inspected(machine, '[replay]\nlayers = []\ninclude = [".claude"]\n' + ONE_CASE)
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+    assert problems == []
 
 
 def test_a_layer_that_is_not_selected_is_not_read(machine: Host) -> None:
